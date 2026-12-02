@@ -77,6 +77,7 @@ from config import (
     save_tag_presets,
 )
 from lensa_worker import LensaOntWorker, format_ont_report_html, normalize_internet_number
+from ops_worker import OpsAssignWorker, format_ops_order_summary_html
 from wfm_worker import WfmFlowWorker, build_flow_summary_caption, unmask_caption_with_flow_data
 
 logging.basicConfig(
@@ -107,7 +108,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     PRESET_PICK_MEMBERS,
     RESTORE_UPLOAD,
     ONT_ASK_NUMBER,
-) = range(19)
+    OPS_ASK_QUERY,
+    OPS_FILTER_TECH,
+) = range(21)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -244,6 +247,7 @@ def build_provisioning_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("📱 ADING Mobile & Web (Auto-Dispatch)", callback_data="menu:ading")],
+            [InlineKeyboardButton("👷 Assign WO (Lensa Ops)", callback_data="ops:assign:prov")],
             [
                 InlineKeyboardButton("🔄 Restart ONT", callback_data="prov:ont:restart"),
                 InlineKeyboardButton("📶 Ukur ONT", callback_data="prov:ont:ukur"),
@@ -302,6 +306,7 @@ def build_assurance_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("📊 List Closing Tiket", callback_data="assur:closing")],
+            [InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur")],
             [InlineKeyboardButton("✨ Buat Jadwal Assurance", callback_data="menu:custom")],
             [
                 InlineKeyboardButton("📋 Jadwal Assurance", callback_data="menu:list:assurance"),
@@ -4305,6 +4310,69 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
+    if data.startswith("ops:page:") or data == "ops:resetfilter":
+        chat = update.effective_chat
+        if chat:
+            sess = context.bot_data.get("ops_pending", {}).get(chat.id)
+            if not sess:
+                await query.edit_message_text(
+                    "Sesi Assign Lensa Ops sudah berakhir. Mulai lagi dengan /assign.",
+                    reply_markup=build_back_menu_keyboard(),
+                )
+                return
+            if data == "ops:resetfilter":
+                sess["filter"] = ""
+                page = 0
+            else:
+                try:
+                    page = max(0, int(data.split(":", 2)[2]))
+                except ValueError:
+                    page = 0
+            sess["page"] = page
+            text, markup = _render_ops_picker_view(sess)
+            try:
+                await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+            except BadRequest as exc:
+                if "Message is not modified" not in str(exc):
+                    raise
+        return
+
+    if data.startswith("ops:pick:"):
+        chat = update.effective_chat
+        if chat:
+            sess = context.bot_data.get("ops_pending", {}).get(chat.id)
+            if not sess:
+                await query.edit_message_text(
+                    "Sesi Assign Lensa Ops sudah berakhir. Mulai lagi dengan /assign.",
+                    reply_markup=build_back_menu_keyboard(),
+                )
+                return
+            try:
+                idx = int(data.split(":", 2)[2])
+            except ValueError:
+                return
+            techs: list[dict[str, str]] = sess.get("technicians") or []
+            if not (0 <= idx < len(techs)):
+                return
+            chosen = techs[idx]
+            await query.edit_message_text(
+                f"⏳ <b>Menugaskan</b> <code>{html.escape(str(sess.get('query') or ''))}</code> "
+                f"ke <b>{html.escape(chosen['label'])}</b> via Lensa Ops...",
+                parse_mode="HTML",
+            )
+            _spawn_ops_assign_task(
+                context,
+                chat.id,
+                query.message,
+                sess["order"],
+                str(sess.get("query") or ""),
+                str(sess.get("sto") or ""),
+                chosen["value"],
+                chosen["label"],
+                origin=str(sess.get("origin") or "prov"),
+            )
+        return
+
     if data.startswith("prov:ont:doreboot:"):
         no_inet = data.split(":", 3)[3].strip()
         chat = update.effective_chat
@@ -6386,11 +6454,355 @@ async def cmd_ukuront(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     return ConversationHandler.END
 
 
+def _render_ops_picker_view(session: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Bangun teks detail order Lensa Ops + tombol pilihan teknisi berpaginasi."""
+    query_text = str(session.get("query") or "")
+    order_data: dict[str, Any] = session.get("order") or {}
+    sto = str(session.get("sto") or "")
+    techs: list[dict[str, str]] = session.get("technicians") or []
+    flt = str(session.get("filter") or "").strip()
+    origin = str(session.get("origin") or "prov")
+    page = max(0, int(session.get("page") or 0))
+    per_page = 10
+
+    indexed = list(enumerate(techs))
+    if flt:
+        flt_low = flt.lower()
+        indexed = [
+            (idx, item)
+            for idx, item in indexed
+            if flt_low in item["label"].lower() or flt_low in item["value"].lower()
+        ]
+
+    total = len(indexed)
+    max_page = max(0, (total - 1) // per_page) if total else 0
+    if page > max_page:
+        page = max_page
+    slice_items = indexed[page * per_page : (page + 1) * per_page]
+
+    summary = format_ops_order_summary_html(query_text, order_data, sto)
+    flt_note = f"\n🔍 Filter aktif: <code>{html.escape(flt)}</code> ({total} cocok)" if flt else ""
+    if total > 0:
+        prompt_line = f"\n\n👷 <b>Pilih Teknisi</b> (Hal {page + 1}/{max_page + 1} • {total} teknisi):{flt_note}"
+    else:
+        prompt_line = f"\n\n⚠️ <i>Tidak ada teknisi ditemukan untuk STO <code>{html.escape(sto or '-')}</code>.</i>{flt_note}"
+
+    buttons: list[list[InlineKeyboardButton]] = []
+    for orig_idx, item in slice_items:
+        lbl = item["label"]
+        if len(lbl) > 42:
+            lbl = lbl[:39] + "..."
+        buttons.append([InlineKeyboardButton(f"👷 {lbl}", callback_data=f"ops:pick:{orig_idx}")])
+
+    nav_row: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"ops:page:{page - 1}"))
+    if page < max_page:
+        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"ops:page:{page + 1}"))
+    if nav_row:
+        buttons.append(nav_row)
+
+    tool_row: list[InlineKeyboardButton] = [InlineKeyboardButton("🔍 Cari Nama / NIK", callback_data="ops:filter")]
+    if flt:
+        tool_row.append(InlineKeyboardButton("🔄 Reset Filter", callback_data="ops:resetfilter"))
+    buttons.append(tool_row)
+
+    back_cb = "menu:assurance" if origin == "assur" else "menu:provisioning"
+    back_lbl = "⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning"
+    buttons.append(
+        [
+            InlineKeyboardButton(back_lbl, callback_data=back_cb),
+            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+        ]
+    )
+    return summary + prompt_line, InlineKeyboardMarkup(buttons)
+
+
+def _spawn_ops_search_task(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    status_msg: Any,
+    query_text: str,
+    *,
+    tech_filter: str = "",
+    origin: str = "prov",
+) -> None:
+    """Cari WO/INC + daftar teknisi di ops.tacc.id di background agar /otpops tidak terblokir."""
+    config: BotConfig = context.bot_data["config"]
+    worker: OpsAssignWorker = context.bot_data.setdefault("ops_worker", OpsAssignWorker(config.schedules_file.parent))
+
+    async def _notify_otp(msg_html: str) -> None:
+        await context.bot.send_message(chat_id=chat_id, text=msg_html, parse_mode="HTML")
+
+    async def _run() -> None:
+        try:
+            res = await worker.search_order(query_text, _notify_otp)
+            sess = {
+                "query": res["query"],
+                "order": res["order"],
+                "sto": res["sto"],
+                "technicians": res["technicians"],
+                "filter": tech_filter,
+                "page": 0,
+                "origin": origin,
+            }
+            context.bot_data.setdefault("ops_pending", {})[chat_id] = sess
+            text, markup = _render_ops_picker_view(sess)
+            await status_msg.edit_text(text, parse_mode="HTML", reply_markup=markup)
+        except Exception as exc:
+            err_html = (
+                f"❌ <b>Gagal mencari order di Lensa Ops</b> (<code>{html.escape(query_text)}</code>):\n"
+                f"<code>{html.escape(str(exc))}</code>"
+            )
+            back_cb = "menu:assurance" if origin == "assur" else "menu:provisioning"
+            try:
+                await status_msg.edit_text(
+                    err_html,
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("🔄 Coba Lagi", callback_data=f"ops:assign:{origin}"),
+                                InlineKeyboardButton("⬅️ Kembali", callback_data=back_cb),
+                            ]
+                        ]
+                    ),
+                )
+            except TelegramError:
+                await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
+
+    asyncio.create_task(_run())
+
+
+def _spawn_ops_assign_task(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    status_msg: Any,
+    order_data: dict[str, Any],
+    query_text: str,
+    sto: str,
+    tech_nik: str,
+    tech_label: str,
+    *,
+    origin: str = "prov",
+) -> None:
+    """Jalankan POST /api/reassign-manual/reassign di background."""
+    config: BotConfig = context.bot_data["config"]
+    worker: OpsAssignWorker = context.bot_data.setdefault("ops_worker", OpsAssignWorker(config.schedules_file.parent))
+
+    async def _notify_otp(msg_html: str) -> None:
+        await context.bot.send_message(chat_id=chat_id, text=msg_html, parse_mode="HTML")
+
+    async def _run() -> None:
+        back_cb = "menu:assurance" if origin == "assur" else "menu:provisioning"
+        back_lbl = "⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning"
+        try:
+            res = await worker.assign_order(order_data, tech_nik, _notify_otp)
+            resp_preview = str(res.get("response") or "Berhasil reassign").strip()
+            if len(resp_preview) > 250:
+                resp_preview = resp_preview[:247] + "..."
+            msg_html = (
+                "✅ <b>Assign / Reassign Lensa Ops Berhasil!</b>\n\n"
+                f"📋 Order: <code>{html.escape(query_text)}</code>\n"
+                f"🏢 STO: <code>{html.escape(sto or '-')}</code>\n"
+                f"👷 Teknisi: <b>{html.escape(tech_label)}</b> (<code>{html.escape(tech_nik)}</code>)\n"
+                f"📌 Respon: <code>{html.escape(resp_preview)}</code>"
+            )
+            markup = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("👷 Assign Order Lain", callback_data=f"ops:assign:{origin}")],
+                    [
+                        InlineKeyboardButton(back_lbl, callback_data=back_cb),
+                        InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                    ],
+                ]
+            )
+            try:
+                await status_msg.edit_text(msg_html, parse_mode="HTML", reply_markup=markup)
+            except TelegramError:
+                await context.bot.send_message(chat_id=chat_id, text=msg_html, parse_mode="HTML", reply_markup=markup)
+        except Exception as exc:
+            err_html = (
+                f"❌ <b>Gagal Assign</b> <code>{html.escape(query_text)}</code> ke <b>{html.escape(tech_label)}</b>:\n"
+                f"<code>{html.escape(str(exc))}</code>"
+            )
+            try:
+                await status_msg.edit_text(
+                    err_html,
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(back_lbl, callback_data=back_cb)]]),
+                )
+            except TelegramError:
+                await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
+
+    asyncio.create_task(_run())
+
+
+async def ops_assign_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Mulai alur Assign WO Provisioning / INC Assurance via Lensa Ops (ops.tacc.id)."""
+    query = update.callback_query
+    if not query or not query.data:
+        return ConversationHandler.END
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+    await query.answer()
+
+    origin = "assur" if query.data.endswith(":assur") else "prov"
+    context.user_data["ops_origin"] = origin
+    title = "👷 Assign INC Assurance (Lensa Ops)" if origin == "assur" else "👷 Assign WO Provisioning (Lensa Ops)"
+    example = "<code>INC55411910</code>" if origin == "assur" else "<code>WO069272106</code>"
+    await query.edit_message_text(
+        f"<b>{title}</b>\n\n"
+        f"Ketik nomor <b>WO Provisioning</b> atau <b>INC Assurance</b> (contoh: {example}).\n"
+        "<i>Tips: boleh langsung tambah nama/NIK teknisi di belakangnya, misal: <code>WO069272106 ARIFIN</code>.</i>",
+        parse_mode="HTML",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return OPS_ASK_QUERY
+
+
+async def ops_receive_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_chat:
+        return OPS_ASK_QUERY
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+
+    parts = update.message.text.strip().split(None, 1)
+    query_text = parts[0].strip().upper()
+    tech_filter = parts[1].strip() if len(parts) > 1 else ""
+    origin = str(context.user_data.pop("ops_origin", "assur" if query_text.startswith("INC") else "prov"))
+
+    status_msg = await update.message.reply_html(
+        f"⏳ <b>Mencari order</b> <code>{html.escape(query_text)}</code> di Lensa Ops (ops.tacc.id)..."
+    )
+    _spawn_ops_search_task(
+        context,
+        update.effective_chat.id,
+        status_msg,
+        query_text,
+        tech_filter=tech_filter,
+        origin=origin,
+    )
+    return ConversationHandler.END
+
+
+async def ops_filter_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+    await query.answer()
+    await query.edit_message_text(
+        "<b>🔍 Cari Teknisi (Lensa Ops)</b>\n\n"
+        "Ketik sebagian <b>Nama</b> atau <b>NIK</b> teknisi untuk memfilter daftar:",
+        parse_mode="HTML",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return OPS_FILTER_TECH
+
+
+async def ops_receive_filter(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_chat:
+        return OPS_FILTER_TECH
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+
+    sess = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id)
+    if not sess:
+        await update.message.reply_html(
+            "Sesi Assign Lensa Ops sudah berakhir. Mulai lagi dengan /assign.",
+            reply_markup=build_back_menu_keyboard(),
+        )
+        return ConversationHandler.END
+
+    sess["filter"] = update.message.text.strip()
+    sess["page"] = 0
+    text, markup = _render_ops_picker_view(sess)
+    await update.message.reply_html(text, reply_markup=markup)
+    return ConversationHandler.END
+
+
+async def cmd_assign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Perintah cepat: /assign [WO / INC] [opsional: filter nama/NIK teknisi]."""
+    if not update.message or not update.effective_chat:
+        return ConversationHandler.END
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+
+    args = context.args or []
+    if not args:
+        context.user_data["ops_origin"] = "prov"
+        await update.message.reply_html(
+            "<b>👷 Assign WO Provisioning / INC Assurance (Lensa Ops)</b>\n\n"
+            "Silakan langsung ketik nomor <b>WO</b> atau <b>INC</b> (contoh: <code>WO069272106</code> atau <code>INC55411910</code>):",
+            reply_markup=build_cancel_keyboard(),
+        )
+        return OPS_ASK_QUERY
+
+    query_text = args[0].strip().upper()
+    tech_filter = " ".join(args[1:]).strip()
+    origin = "assur" if query_text.startswith("INC") else "prov"
+    status_msg = await update.message.reply_html(
+        f"⏳ <b>Mencari order</b> <code>{html.escape(query_text)}</code> di Lensa Ops (ops.tacc.id)..."
+    )
+    _spawn_ops_search_task(
+        context,
+        update.effective_chat.id,
+        status_msg,
+        query_text,
+        tech_filter=tech_filter,
+        origin=origin,
+    )
+    return ConversationHandler.END
+
+
+async def cmd_otpops(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Masukkan 6 digit kode OTP Google Authenticator untuk Lensa Ops (ops.tacc.id)."""
+    if not update.message:
+        return
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return
+    worker: OpsAssignWorker | None = context.bot_data.get("ops_worker")
+    code = " ".join(context.args or []).strip()
+    if not code:
+        await update.message.reply_html("Gunakan format: <code>/otpops 123456</code> (6 digit dari Google Authenticator Lensa Ops)")
+        return
+    if worker and worker.submit_otp(code):
+        await update.message.reply_html("✅ Kode OTP Lensa Ops diterima! Melanjutkan verifikasi...")
+    else:
+        await update.message.reply_html("ℹ️ Saat ini tidak ada sesi Lensa Ops yang sedang menunggu OTP.")
+
+
 async def post_init(application: Application) -> None:
     config: BotConfig = application.bot_data["config"]
     application.bot_data["wfm_worker"] = WfmFlowWorker(config.schedules_file.parent)
     application.bot_data["lensa_worker"] = LensaOntWorker()
+    application.bot_data["ops_worker"] = OpsAssignWorker(config.schedules_file.parent)
     t_lensa = asyncio.create_task(application.bot_data["lensa_worker"].warmup())
+
+    async def _on_ops_disconnect(msg_html: str) -> None:
+        for adm in (config.admin_ids or {217411824}):
+            try:
+                await application.bot.send_message(chat_id=adm, text=msg_html, parse_mode="HTML")
+            except TelegramError:
+                pass
+
+    t_ops = asyncio.create_task(
+        application.bot_data["ops_worker"].start_keep_alive_loop(600, on_disconnect_cb=_on_ops_disconnect)
+    )
 
     async def _on_wfm_disconnect(msg_html: str) -> None:
         for adm in (config.admin_ids or {217411824}):
@@ -6440,7 +6852,7 @@ async def post_init(application: Application) -> None:
             await asyncio.sleep(300)
 
     t_assur = asyncio.create_task(_assur_auto_sync_loop())
-    application.bot_data["bg_tasks"] = [t_wfm, t_psb, t_assur, t_lensa]
+    application.bot_data["bg_tasks"] = [t_wfm, t_psb, t_assur, t_lensa, t_ops]
     start_ading_http_bridge(application, asyncio.get_running_loop())
     ensure_schedules_file(config.schedules_file)
     jobs = load_schedules(config.schedules_file)
@@ -6505,6 +6917,8 @@ async def post_init(application: Application) -> None:
         [
             BotCommand("menu", "Buka menu utama interaktif"),
             BotCommand("wo", "Ambil SS HD Workorder (WONUM / No AO / No SC)"),
+            BotCommand("assign", "Assign WO Provisioning / INC Assurance (Lensa Ops)"),
+            BotCommand("otpops", "Input 6 digit OTP Google Authenticator Lensa Ops"),
             BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
             BotCommand("ukuront", "Ukur ONT via I-Booster (Lensa)"),
             BotCommand("listpsb", "Lihat List PSB Harian Provisioning"),
@@ -6609,6 +7023,9 @@ def main() -> None:
             CallbackQueryHandler(ont_ask_start, pattern=r"^prov:ont:(restart|ukur)$"),
             CommandHandler(["restartont", "rebootont"], cmd_restartont),
             CommandHandler(["ukuront", "ukur"], cmd_ukuront),
+            CallbackQueryHandler(ops_assign_start, pattern=r"^ops:assign:(prov|assur)$"),
+            CallbackQueryHandler(ops_filter_start, pattern=r"^ops:filter$"),
+            CommandHandler(["assign", "reassign"], cmd_assign),
         ],
         states={
             ASK_TARGET: [
@@ -6700,6 +7117,12 @@ def main() -> None:
             ONT_ASK_NUMBER: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, ont_receive_number),
             ],
+            OPS_ASK_QUERY: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, ops_receive_query),
+            ],
+            OPS_FILTER_TECH: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, ops_receive_filter),
+            ],
         },
         fallbacks=[
             CallbackQueryHandler(wiz_cancel, pattern=r"^wiz:cancel$"),
@@ -6707,7 +7130,7 @@ def main() -> None:
             CommandHandler(["start", "help", "menu"], wiz_fallback_menu),
             CallbackQueryHandler(
                 wiz_fallback_callback,
-                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:)",
+                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|filter$))ops:)",
             ),
         ],
         allow_reentry=True,
@@ -6733,6 +7156,7 @@ def main() -> None:
     application.add_handler(CommandHandler("test", cmd_test))
     application.add_handler(CommandHandler("reload", cmd_reload))
     application.add_handler(CommandHandler("otp", cmd_otp))
+    application.add_handler(CommandHandler("otpops", cmd_otpops))
     application.add_handler(CommandHandler(["wo", "ao", "sc"], cmd_wo))
     application.add_handler(CommandHandler("listpsb", cmd_listpsb))
     application.add_handler(CommandHandler("listclosing", cmd_listclosing))

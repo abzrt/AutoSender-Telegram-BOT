@@ -924,6 +924,83 @@ async def test_cmd_ukuront_and_restartont_enter_interactive_input_state() -> Non
     assert ctx.user_data["ont_mode"] == "restart"
 
 
+@pytest.mark.anyio
+async def test_ops_assign_helpers_menus_and_otp_flow(tmp_path) -> None:
+    from bot import (
+        OPS_ASK_QUERY,
+        _render_ops_picker_view,
+        build_assurance_menu_keyboard,
+        build_provisioning_menu_keyboard,
+        cmd_assign,
+    )
+    from ops_worker import (
+        OpsAssignWorker,
+        extract_order_sto,
+        format_ops_order_summary_html,
+        generate_totp_code,
+    )
+
+    # RFC 6238 test vector (secret "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" at t=59 -> 287082)
+    assert generate_totp_code("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", for_time=59) == "287082"
+
+    sample_order = {
+        "Order Code": "WO069272106",
+        "Work Zone": "NNK",
+        "Customer Name": "Budi Santoso",
+        "Status": "STARTED",
+    }
+    assert extract_order_sto(sample_order) == "NNK"
+    summary_html = format_ops_order_summary_html("WO069272106", sample_order, "NNK")
+    assert "WO069272106" in summary_html
+    assert "NNK" in summary_html
+    assert "Budi Santoso" in summary_html
+
+    # Tombol Assign muncul di menu Provisioning & Assurance
+    prov_cbs = [btn.callback_data for row in build_provisioning_menu_keyboard().inline_keyboard for btn in row]
+    assur_cbs = [btn.callback_data for row in build_assurance_menu_keyboard().inline_keyboard for btn in row]
+    assert "ops:assign:prov" in prov_cbs
+    assert "ops:assign:assur" in assur_cbs
+
+    # Picker teknisi & filter nama/NIK
+    sess = {
+        "query": "INC55411910",
+        "order": sample_order,
+        "sto": "NNK",
+        "technicians": [
+            {"value": "16985859", "label": "ARIFIN - 16985859"},
+            {"value": "16013401", "label": "AHMAD SYAHRIZAL RAMADHANI - 16013401"},
+        ],
+        "filter": "arifin",
+        "page": 0,
+        "origin": "assur",
+    }
+    txt, kb = _render_ops_picker_view(sess)
+    assert "1 cocok" in txt
+    cbs = [b.callback_data for row in kb.inline_keyboard for b in row]
+    assert "ops:pick:0" in cbs
+    assert "ops:pick:1" not in cbs
+    assert "ops:resetfilter" in cbs
+
+    # /assign tanpa argumen langsung masuk state OPS_ASK_QUERY
+    cfg = BotConfig(bot_token="dummy", admin_ids={217411824})
+    upd = SimpleNamespace(
+        message=SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock()),
+        effective_chat=SimpleNamespace(id=217411824),
+        effective_user=SimpleNamespace(id=217411824),
+    )
+    ctx = SimpleNamespace(bot_data={"config": cfg}, user_data={}, args=[])
+    assert await cmd_assign(upd, ctx) == OPS_ASK_QUERY
+
+    # submit_otp menerima 6 digit Google Authenticator
+    worker = OpsAssignWorker(tmp_path)
+    assert worker.submit_otp("12345") is False
+    loop = __import__("asyncio").get_running_loop()
+    worker._otp_future = loop.create_future()
+    assert worker.submit_otp("123 456") is True
+    assert worker._otp_future.result() == "123456"
+
+
+
 
 
 
