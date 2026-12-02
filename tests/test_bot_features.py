@@ -902,6 +902,29 @@ def test_lensa_ont_helpers_and_provisioning_buttons() -> None:
     assert "prov:ont:ukur" in prov_cbs
 
 
+@pytest.mark.anyio
+async def test_cmd_ukuront_and_restartont_enter_interactive_input_state() -> None:
+    from bot import ONT_ASK_NUMBER, cmd_restartont, cmd_ukuront
+
+    cfg = BotConfig(bot_token="dummy", admin_ids={217411824})
+    msg = SimpleNamespace(reply_html=AsyncMock(), reply_text=AsyncMock())
+    upd = SimpleNamespace(
+        message=msg,
+        effective_chat=SimpleNamespace(id=217411824),
+        effective_user=SimpleNamespace(id=217411824),
+    )
+    ctx = SimpleNamespace(bot_data={"config": cfg}, user_data={}, args=[])
+
+    state_u = await cmd_ukuront(upd, ctx)
+    assert state_u == ONT_ASK_NUMBER
+    assert ctx.user_data["ont_mode"] == "ukur"
+
+    state_r = await cmd_restartont(upd, ctx)
+    assert state_r == ONT_ASK_NUMBER
+    assert ctx.user_data["ont_mode"] == "restart"
+
+
+
 
 
 

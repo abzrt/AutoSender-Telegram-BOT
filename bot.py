@@ -6323,68 +6323,62 @@ async def ont_receive_number(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return ConversationHandler.END
 
 
-async def cmd_restartont(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Perintah cepat: /restartont <No. Internet>."""
+async def cmd_restartont(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Perintah cepat: /restartont [No. Internet] (jika tanpa argumen, langsung minta input No. Internet)."""
     if not update.message or not update.effective_chat:
-        return
+        return ConversationHandler.END
     config: BotConfig = context.bot_data["config"]
     if not is_admin(update, config, context.bot_data):
         await deny_access(update)
-        return
+        return ConversationHandler.END
     args = context.args or []
     if not args:
+        context.user_data["ont_mode"] = "restart"
         await update.message.reply_html(
             "<b>🔄 Restart ONT (I-Booster)</b>\n\n"
-            "Gunakan format:\n<code>/restartont 162511006691</code>\n\n"
-            "Atau klik tombol <b>🔄 Restart ONT</b> di menu 📦 Provisioning.",
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton("🔄 Restart ONT", callback_data="prov:ont:restart"),
-                        InlineKeyboardButton("📶 Ukur ONT", callback_data="prov:ont:ukur"),
-                    ]
-                ]
-            ),
+            "Silakan langsung ketik <b>Nomor Internet</b> (contoh: <code>162511006691</code>):",
+            reply_markup=build_cancel_keyboard(),
         )
-        return
+        return ONT_ASK_NUMBER
     try:
         clean_no = normalize_internet_number(args[0])
     except ValueError as exc:
         await update.message.reply_text(str(exc))
-        return
+        return ConversationHandler.END
     status_msg = await update.message.reply_html(
         f"⏳ <b>Mengukur &amp; me-restart ONT</b> <code>{clean_no}</code> via IboosterDiagnosticBot..."
     )
     _spawn_ont_task(context, update.effective_chat.id, status_msg, clean_no, do_reboot=True)
+    return ConversationHandler.END
 
 
-async def cmd_ukuront(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Perintah cepat: /ukuront <No. Internet>."""
+async def cmd_ukuront(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Perintah cepat: /ukuront [No. Internet] (jika tanpa argumen, langsung minta input No. Internet)."""
     if not update.message or not update.effective_chat:
-        return
+        return ConversationHandler.END
     config: BotConfig = context.bot_data["config"]
     if not is_admin(update, config, context.bot_data):
         await deny_access(update)
-        return
+        return ConversationHandler.END
     args = context.args or []
     if not args:
+        context.user_data["ont_mode"] = "ukur"
         await update.message.reply_html(
             "<b>📶 Ukur ONT (I-Booster)</b>\n\n"
-            "Gunakan format:\n<code>/ukuront 162511006691</code>",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("📶 Ukur ONT", callback_data="prov:ont:ukur")]]
-            ),
+            "Silakan langsung ketik <b>Nomor Internet</b> (contoh: <code>162511006691</code>):",
+            reply_markup=build_cancel_keyboard(),
         )
-        return
+        return ONT_ASK_NUMBER
     try:
         clean_no = normalize_internet_number(args[0])
     except ValueError as exc:
         await update.message.reply_text(str(exc))
-        return
+        return ConversationHandler.END
     status_msg = await update.message.reply_html(
         f"⏳ <b>Mengukur ONT</b> <code>{clean_no}</code> via IboosterDiagnosticBot..."
     )
     _spawn_ont_task(context, update.effective_chat.id, status_msg, clean_no, do_reboot=False)
+    return ConversationHandler.END
 
 
 async def post_init(application: Application) -> None:
@@ -6607,6 +6601,8 @@ def main() -> None:
             CallbackQueryHandler(restore_start, pattern=r"^backup:restore$"),
             CommandHandler("restore", restore_start),
             CallbackQueryHandler(ont_ask_start, pattern=r"^prov:ont:(restart|ukur)$"),
+            CommandHandler(["restartont", "rebootont"], cmd_restartont),
+            CommandHandler(["ukuront", "ukur"], cmd_ukuront),
         ],
         states={
             ASK_TARGET: [
@@ -6732,8 +6728,6 @@ def main() -> None:
     application.add_handler(CommandHandler("reload", cmd_reload))
     application.add_handler(CommandHandler("otp", cmd_otp))
     application.add_handler(CommandHandler(["wo", "ao", "sc"], cmd_wo))
-    application.add_handler(CommandHandler(["restartont", "rebootont"], cmd_restartont))
-    application.add_handler(CommandHandler(["ukuront", "ukur"], cmd_ukuront))
     application.add_handler(CommandHandler("listpsb", cmd_listpsb))
     application.add_handler(CommandHandler("listclosing", cmd_listclosing))
     application.add_handler(CallbackQueryHandler(handle_menu_callback))
