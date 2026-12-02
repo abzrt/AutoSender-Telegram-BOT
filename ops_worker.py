@@ -408,7 +408,8 @@ class OpsAssignWorker:
 
     @staticmethod
     def _build_lensacore_techs(widget_data: dict[str, Any]) -> list[dict[str, str]]:
-        """Susun daftar teknisi dari w_dispatch_list (teknisi STO lokal dulu, lalu reassign_technicians)."""
+        """Susun daftar teknisi dari w_dispatch_list khusus untuk STO NNK dan SNY (terurut nama)."""
+        allowed_stos = {"NNK", "SNY"}
         seen: set[str] = set()
         result: list[dict[str, str]] = []
         for bucket in ("technicians", "reassign_technicians"):
@@ -421,12 +422,21 @@ class OpsAssignWorker:
                 nik = str(item.get("nik") or "").strip()
                 if not nik or nik in seen:
                     continue
+                wzs = {
+                    z.strip().upper()
+                    for z in re.split(r"[,;/\s]+", str(item.get("workzone") or ""))
+                    if z.strip()
+                }
+                if not (wzs & allowed_stos):
+                    continue
                 seen.add(nik)
                 name = str(item.get("name") or nik).strip()
                 utype = str(item.get("user_type") or item.get("unit") or "").strip()
                 short_tag = utype.replace("TEKNISI_", "")[:12]
-                label = f"{name} - {nik}" + (f" [{short_tag}]" if short_tag else "")
+                sto_tag = "/".join(sorted(wzs & allowed_stos))
+                label = f"{name} - {nik} [{sto_tag}" + (f"/{short_tag}]" if short_tag else "]")
                 result.append({"value": nik, "label": label})
+        result.sort(key=lambda x: x["label"].lower())
         return result
 
     async def _search_order_lensacore(
