@@ -76,6 +76,7 @@ from config import (
     save_schedules,
     save_tag_presets,
 )
+from lensa_worker import LensaOntWorker, format_ont_report_html, normalize_internet_number
 from wfm_worker import WfmFlowWorker, build_flow_summary_caption, unmask_caption_with_flow_data
 
 logging.basicConfig(
@@ -105,7 +106,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     PRESET_ASK_NAME,
     PRESET_PICK_MEMBERS,
     RESTORE_UPLOAD,
-) = range(18)
+    ONT_ASK_NUMBER,
+) = range(19)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -242,6 +244,10 @@ def build_provisioning_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("📱 ADING Mobile & Web (Auto-Dispatch)", callback_data="menu:ading")],
+            [
+                InlineKeyboardButton("🔄 Restart ONT", callback_data="prov:ont:restart"),
+                InlineKeyboardButton("📶 Ukur ONT", callback_data="prov:ont:ukur"),
+            ],
             [InlineKeyboardButton("📋 List PSB Hari Ini", callback_data="prov:psblist")],
             [
                 InlineKeyboardButton("🖥️ Status WFM & Channel", callback_data="prov:wfmstatus"),
@@ -4299,6 +4305,18 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
+    if data.startswith("prov:ont:doreboot:"):
+        no_inet = data.split(":", 3)[3].strip()
+        chat = update.effective_chat
+        if chat and no_inet:
+            status_msg = await context.bot.send_message(
+                chat_id=chat.id,
+                text=f"⏳ <b>Mengukur &amp; me-restart ONT</b> <code>{html.escape(no_inet)}</code> via I-Booster...",
+                parse_mode="HTML",
+            )
+            _spawn_ont_task(context, chat.id, status_msg, no_inet, do_reboot=True)
+        return
+
     if data == "prov:psblist":
         psb_text = format_psb_daily_list(config.schedules_file.parent, config.tzinfo)
         try:
@@ -6191,9 +6209,188 @@ async def cmd_wo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     asyncio.create_task(_run_wo_task())
 
 
+def _spawn_ont_task(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    status_msg: Any,
+    no_internet: str,
+    *,
+    do_reboot: bool,
+) -> None:
+    """Jalankan Ukur / Restart ONT (IboosterDiagnosticBot) di background agar bot tetap responsif."""
+    worker: LensaOntWorker = context.bot_data.setdefault("lensa_worker", LensaOntWorker())
+
+    async def _run_ont() -> None:
+        try:
+            result = await (worker.reboot_ont(no_internet) if do_reboot else worker.ukur_ont(no_internet))
+            report_html = format_ont_report_html(result, include_reboot=do_reboot)
+            rows: list[list[InlineKeyboardButton]] = []
+            if not do_reboot and result.get("found"):
+                rows.append(
+                    [InlineKeyboardButton("🔄 Reboot ONT Ini", callback_data=f"prov:ont:doreboot:{result['no_internet']}")]
+                )
+            rows.append(
+                [
+                    InlineKeyboardButton("🔄 Restart ONT Lain", callback_data="prov:ont:restart"),
+                    InlineKeyboardButton("📶 Ukur ONT Lain", callback_data="prov:ont:ukur"),
+                ]
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
+                    InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                ]
+            )
+            await status_msg.edit_text(
+                report_html,
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+        except Exception as exc:
+            err_html = (
+                f"❌ <b>Gagal {'Restart' if do_reboot else 'Ukur'} ONT</b> "
+                f"(<code>{html.escape(no_internet)}</code>):\n<code>{html.escape(str(exc))}</code>"
+            )
+            try:
+                await status_msg.edit_text(
+                    err_html,
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
+                                InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                            ]
+                        ]
+                    ),
+                )
+            except TelegramError:
+                await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
+
+    asyncio.create_task(_run_ont())
+
+
+async def ont_ask_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Mulai alur interaktif Restart / Ukur ONT dari menu Provisioning."""
+    query = update.callback_query
+    if not query or not query.data:
+        return ConversationHandler.END
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+    await query.answer()
+
+    mode = "restart" if query.data.endswith(":restart") else "ukur"
+    context.user_data["ont_mode"] = mode
+    title = "🔄 Restart ONT (I-Booster)" if mode == "restart" else "📶 Ukur ONT (I-Booster)"
+    desc = (
+        "Bot akan menjalankan <code>/ukur</code> → <b>No. Internet</b> → <code>/reboot</code> otomatis di <b>IboosterDiagnosticBot</b>."
+        if mode == "restart"
+        else "Bot akan menjalankan <code>/ukur</code> → <b>No. Internet</b> di <b>IboosterDiagnosticBot</b>."
+    )
+    await query.edit_message_text(
+        f"<b>{title}</b>\n\n"
+        f"{desc}\n\n"
+        "Silakan ketik <b>Nomor Internet</b> (contoh: <code>162511006691</code>):",
+        parse_mode="HTML",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return ONT_ASK_NUMBER
+
+
+async def ont_receive_number(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_chat:
+        return ONT_ASK_NUMBER
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+
+    try:
+        clean_no = normalize_internet_number(update.message.text)
+    except ValueError as exc:
+        await update.message.reply_text(str(exc), reply_markup=build_cancel_keyboard())
+        return ONT_ASK_NUMBER
+
+    mode = str(context.user_data.pop("ont_mode", "restart"))
+    do_reboot = mode == "restart"
+    label = "Mengukur &amp; me-restart" if do_reboot else "Mengukur"
+    status_msg = await update.message.reply_html(
+        f"⏳ <b>{label} ONT</b> <code>{clean_no}</code> via IboosterDiagnosticBot..."
+    )
+    _spawn_ont_task(context, update.effective_chat.id, status_msg, clean_no, do_reboot=do_reboot)
+    return ConversationHandler.END
+
+
+async def cmd_restartont(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Perintah cepat: /restartont <No. Internet>."""
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_html(
+            "<b>🔄 Restart ONT (I-Booster)</b>\n\n"
+            "Gunakan format:\n<code>/restartont 162511006691</code>\n\n"
+            "Atau klik tombol <b>🔄 Restart ONT</b> di menu 📦 Provisioning.",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🔄 Restart ONT", callback_data="prov:ont:restart"),
+                        InlineKeyboardButton("📶 Ukur ONT", callback_data="prov:ont:ukur"),
+                    ]
+                ]
+            ),
+        )
+        return
+    try:
+        clean_no = normalize_internet_number(args[0])
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
+        return
+    status_msg = await update.message.reply_html(
+        f"⏳ <b>Mengukur &amp; me-restart ONT</b> <code>{clean_no}</code> via IboosterDiagnosticBot..."
+    )
+    _spawn_ont_task(context, update.effective_chat.id, status_msg, clean_no, do_reboot=True)
+
+
+async def cmd_ukuront(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Perintah cepat: /ukuront <No. Internet>."""
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return
+    args = context.args or []
+    if not args:
+        await update.message.reply_html(
+            "<b>📶 Ukur ONT (I-Booster)</b>\n\n"
+            "Gunakan format:\n<code>/ukuront 162511006691</code>",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("📶 Ukur ONT", callback_data="prov:ont:ukur")]]
+            ),
+        )
+        return
+    try:
+        clean_no = normalize_internet_number(args[0])
+    except ValueError as exc:
+        await update.message.reply_text(str(exc))
+        return
+    status_msg = await update.message.reply_html(
+        f"⏳ <b>Mengukur ONT</b> <code>{clean_no}</code> via IboosterDiagnosticBot..."
+    )
+    _spawn_ont_task(context, update.effective_chat.id, status_msg, clean_no, do_reboot=False)
+
+
 async def post_init(application: Application) -> None:
     config: BotConfig = application.bot_data["config"]
     application.bot_data["wfm_worker"] = WfmFlowWorker(config.schedules_file.parent)
+    application.bot_data["lensa_worker"] = LensaOntWorker()
 
     async def _on_wfm_disconnect(msg_html: str) -> None:
         for adm in (config.admin_ids or {217411824}):
@@ -6308,6 +6505,8 @@ async def post_init(application: Application) -> None:
         [
             BotCommand("menu", "Buka menu utama interaktif"),
             BotCommand("wo", "Ambil SS HD Workorder (WONUM / No AO / No SC)"),
+            BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
+            BotCommand("ukuront", "Ukur ONT via I-Booster (Lensa)"),
             BotCommand("listpsb", "Lihat List PSB Harian Provisioning"),
             BotCommand("listclosing", "Lihat List Closing Tiket Assurance"),
             BotCommand("targets", "Kelola ID Grup/User/Channel"),
@@ -6407,6 +6606,7 @@ def main() -> None:
             CallbackQueryHandler(preset_new_start, pattern=r"^preset:new$"),
             CallbackQueryHandler(restore_start, pattern=r"^backup:restore$"),
             CommandHandler("restore", restore_start),
+            CallbackQueryHandler(ont_ask_start, pattern=r"^prov:ont:(restart|ukur)$"),
         ],
         states={
             ASK_TARGET: [
@@ -6495,6 +6695,9 @@ def main() -> None:
             RESTORE_UPLOAD: [
                 MessageHandler(filters.Document.ALL | (filters.TEXT & ~filters.COMMAND), restore_receive_file),
             ],
+            ONT_ASK_NUMBER: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, ont_receive_number),
+            ],
         },
         fallbacks=[
             CallbackQueryHandler(wiz_cancel, pattern=r"^wiz:cancel$"),
@@ -6502,7 +6705,7 @@ def main() -> None:
             CommandHandler(["start", "help", "menu"], wiz_fallback_menu),
             CallbackQueryHandler(
                 wiz_fallback_callback,
-                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|prov:|assur:|ading:|editdiv:)",
+                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:)",
             ),
         ],
         allow_reentry=True,
@@ -6529,6 +6732,8 @@ def main() -> None:
     application.add_handler(CommandHandler("reload", cmd_reload))
     application.add_handler(CommandHandler("otp", cmd_otp))
     application.add_handler(CommandHandler(["wo", "ao", "sc"], cmd_wo))
+    application.add_handler(CommandHandler(["restartont", "rebootont"], cmd_restartont))
+    application.add_handler(CommandHandler(["ukuront", "ukur"], cmd_ukuront))
     application.add_handler(CommandHandler("listpsb", cmd_listpsb))
     application.add_handler(CommandHandler("listclosing", cmd_listclosing))
     application.add_handler(CallbackQueryHandler(handle_menu_callback))

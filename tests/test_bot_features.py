@@ -865,5 +865,43 @@ async def test_register_jobs_skips_expired_date_and_editdiv_callback_works(tmp_p
     await handle_menu_callback(fake_update2, fake_ctx)
 
 
+def test_lensa_ont_helpers_and_provisioning_buttons() -> None:
+    from bot import build_provisioning_menu_keyboard
+    from lensa_worker import (
+        format_ont_report_html,
+        is_ibooster_device_found,
+        is_reboot_success,
+        normalize_internet_number,
+    )
+
+    assert normalize_internet_number("1625-1100-6691") == "162511006691"
+    with pytest.raises(ValueError, match="Nomor internet tidak valid"):
+        normalize_internet_number("123")
+
+    assert is_ibooster_device_found("Berikut hasil pengukuran i-booster untuk nomor internet 162511006691.") is True
+    assert is_ibooster_device_found("Maaf, sepertinya sistem tidak menemukan device yang diduduki nomor internet 161502308366.") is False
+    assert is_reboot_success("Action Reboot : Berhasil") is True
+    assert is_reboot_success("Action Reboot : Gagal") is False
+
+    html_out = format_ont_report_html(
+        {
+            "ok": True,
+            "found": True,
+            "no_internet": "162511006691",
+            "ukur_text": "CLID = GPON02\nONU Status : ONLINE",
+            "reboot_text": "Action Reboot : Berhasil",
+        },
+        include_reboot=True,
+    )
+    assert "Restart ONT Selesai" in html_out
+    assert "162511006691" in html_out
+    assert "Action Reboot : Berhasil" in html_out
+
+    prov_cbs = [btn.callback_data for row in build_provisioning_menu_keyboard().inline_keyboard for btn in row]
+    assert "prov:ont:restart" in prov_cbs
+    assert "prov:ont:ukur" in prov_cbs
+
+
+
 
 

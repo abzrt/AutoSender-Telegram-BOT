@@ -10,7 +10,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
-# Salin kode bot, WFM standalone worker & jadwal awal
-COPY bot.py config.py wfm_worker.py schedules.json ./
+# Salin kode bot, WFM standalone worker, Lensa ONT worker & jadwal awal
+COPY bot.py config.py wfm_worker.py lensa_worker.py schedules.json ./
 
 CMD ["python", "bot.py"]
