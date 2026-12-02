@@ -714,3 +714,99 @@ def test_jobs_list_shows_message_preview_and_number() -> None:
     assert any(t.startswith("⚙️ #2 🖼️ Foto") for t in btn_texts)
 
 
+@pytest.mark.anyio
+async def test_antispam_works_across_private_group_channel_username_and_retries(tmp_path) -> None:
+    import asyncio
+    from bot import replace_previous_wo_messages, send_self_preview_message
+    from config import load_runtime_state
+
+    cfg = BotConfig(bot_token="dummy", schedules_file=tmp_path / "schedules.json")
+
+    # 1. Scheduled job ke teknisi pribadi, grup, channel ID, dan @username channel + retry delete saat transient error
+    fake_bot = AsyncMock()
+    msg_seq = iter(
+        [
+            SimpleNamespace(message_id=11, chat=SimpleNamespace(id=217411824)),
+            SimpleNamespace(message_id=12, chat=SimpleNamespace(id=-4042906266)),
+            SimpleNamespace(message_id=13, chat=SimpleNamespace(id=-1002202217652)),
+            SimpleNamespace(message_id=14, chat=SimpleNamespace(id=-100999888777)),
+            SimpleNamespace(message_id=21, chat=SimpleNamespace(id=217411824)),
+            SimpleNamespace(message_id=22, chat=SimpleNamespace(id=-4042906266)),
+            SimpleNamespace(message_id=23, chat=SimpleNamespace(id=-1002202217652)),
+            SimpleNamespace(message_id=24, chat=SimpleNamespace(id=-100999888777)),
+        ]
+    )
+    fake_bot.send_message.side_effect = lambda **kw: next(msg_seq)
+    # Simulasikan delete pertama gagal sesaat lalu sukses di retry ke-2
+    fake_bot.delete_message.side_effect = [
+        TelegramError("Temporary timeout"),
+        None,
+        None,
+        None,
+        None,
+    ]
+
+    job = ScheduleJob(
+        id="multi_1",
+        name="Multi Target",
+        trigger="interval",
+        minutes=30,
+        chat_ids=[217411824, -4042906266, -1002202217652, "@channel_teknisi"],
+        message="Pengingat multi target",
+        auto_delete_prev=True,
+    )
+
+    ok1, fail1 = await send_scheduled_message(fake_bot, job, config=cfg)
+    assert (ok1, fail1) == (4, 0)
+    ok2, fail2 = await send_scheduled_message(fake_bot, job, config=cfg)
+    assert (ok2, fail2) == (4, 0)
+
+    deleted_pairs = [(c.kwargs["chat_id"], c.kwargs["message_id"]) for c in fake_bot.delete_message.call_args_list]
+    assert (217411824, 11) in deleted_pairs
+    assert (-4042906266, 12) in deleted_pairs
+    assert (-1002202217652, 13) in deleted_pairs
+    assert (-100999888777, 14) in deleted_pairs
+
+    # 2. Dua job berjalan paralel tidak boleh saling menimpa state.json
+    bot_par = AsyncMock()
+    par_ids = iter([SimpleNamespace(message_id=301), SimpleNamespace(message_id=401)])
+    bot_par.send_message.side_effect = lambda **kw: next(par_ids)
+    j_a = ScheduleJob(id="par_a", name="A", trigger="interval", minutes=10, chat_ids=[111], message="A")
+    j_b = ScheduleJob(id="par_b", name="B", trigger="interval", minutes=10, chat_ids=[222], message="B")
+    await asyncio.gather(
+        send_scheduled_message(bot_par, j_a, config=cfg),
+        send_scheduled_message(bot_par, j_b, config=cfg),
+    )
+    st = load_runtime_state(cfg.resolved_state_file)["last_messages"]
+    assert st["par_a"]["111"] == 301
+    assert st["par_b"]["222"] == 401
+
+    # 3. replace_previous_wo_messages mendukung @username, private chat, grup, dan channel
+    bot_wo = AsyncMock()
+    d1 = await replace_previous_wo_messages(
+        bot_wo,
+        tmp_path,
+        "WO999888",
+        [{"chat_id": "@channel_teknisi", "message_id": 501}, {"chat_id": 217411824, "message_id": 502}],
+    )
+    assert d1 == 0
+    d2 = await replace_previous_wo_messages(
+        bot_wo,
+        tmp_path,
+        "WO999888",
+        [{"chat_id": "@channel_teknisi", "message_id": 601}, {"chat_id": 217411824, "message_id": 602}],
+    )
+    assert d2 == 2
+    wo_del = [(c.kwargs["chat_id"], c.kwargs["message_id"]) for c in bot_wo.delete_message.call_args_list]
+    assert ("@channel_teknisi", 501) in wo_del
+    assert (217411824, 502) in wo_del
+
+    # 4. Preview ke diri sendiri (pribadi) juga auto-delete preview sebelumnya
+    bot_prev = AsyncMock()
+    bot_prev.send_message.side_effect = [SimpleNamespace(message_id=701), SimpleNamespace(message_id=702)]
+    await send_self_preview_message(bot_prev, self_chat_id=217411824, message="Preview 1", config=cfg)
+    await send_self_preview_message(bot_prev, self_chat_id=217411824, message="Preview 2", config=cfg)
+    bot_prev.delete_message.assert_awaited_once_with(chat_id=217411824, message_id=701)
+
+
+

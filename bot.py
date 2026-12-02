@@ -1110,6 +1110,61 @@ async def resolve_mention_usernames_for_chat(
     return uid_usernames, warnings
 
 
+_STATE_FILE_LOCKS: dict[int, asyncio.Lock] = {}
+_WO_STORE_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _get_loop_lock(registry: dict[int, asyncio.Lock]) -> asyncio.Lock:
+    lid = id(asyncio.get_running_loop())
+    lock = registry.get(lid)
+    if lock is None:
+        lock = asyncio.Lock()
+        registry[lid] = lock
+    return lock
+
+
+def _normalize_chat_id(chat_id: int | str) -> int | str:
+    if isinstance(chat_id, int):
+        return chat_id
+    s = str(chat_id).strip()
+    if s and (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+        return int(s)
+    return s
+
+
+async def _safe_delete_message(
+    bot: Any,
+    chat_id: int | str,
+    message_id: int,
+    max_retries: int = 2,
+) -> bool:
+    """Hapus pesan Telegram dengan retry ringan & logging (mendukung chat pribadi, grup, channel, & @username)."""
+    norm_cid = _normalize_chat_id(chat_id)
+    attempts = max(1, max_retries)
+    for attempt in range(attempts):
+        try:
+            await bot.delete_message(chat_id=norm_cid, message_id=int(message_id))
+            return True
+        except RetryAfter as exc:
+            if attempt + 1 < attempts:
+                wait_sec = min(float(getattr(exc, "retry_after", 1.0)), 5.0)
+                await asyncio.sleep(max(0.0, wait_sec))
+            else:
+                logger.warning("Gagal auto-delete msg %s di chat %s (rate-limit): %s", message_id, norm_cid, exc)
+        except TelegramError as exc:
+            err_low = str(exc).lower()
+            if any(k in err_low for k in ("message to delete not found", "message identifier is not specified")):
+                return True
+            if any(k in err_low for k in ("message can't be deleted", "not enough rights", "chat not found")):
+                logger.warning("Auto-delete ditolak Telegram (msg %s di chat %s): %s", message_id, norm_cid, exc)
+                return False
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.5)
+            else:
+                logger.warning("Gagal auto-delete msg %s di chat %s: %s", message_id, norm_cid, exc)
+    return False
+
+
 async def send_self_preview_message(
     bot: Bot,
     self_chat_id: int,
@@ -1176,11 +1231,12 @@ async def send_self_preview_message(
     )
 
     try:
+        sent_msg: Any = None
         if photo:
             photo_path = Path(photo)
             if photo_path.exists() and photo_path.is_file():
                 with photo_path.open("rb") as photo_file:
-                    await bot.send_photo(
+                    sent_msg = await bot.send_photo(
                         chat_id=self_chat_id,
                         photo=photo_file,
                         caption=final_text or None,
@@ -1188,7 +1244,7 @@ async def send_self_preview_message(
                         reply_markup=reply_markup,
                     )
             else:
-                await bot.send_photo(
+                sent_msg = await bot.send_photo(
                     chat_id=self_chat_id,
                     photo=photo,
                     caption=final_text or None,
@@ -1199,7 +1255,7 @@ async def send_self_preview_message(
             doc_path = Path(document)
             if doc_path.exists() and doc_path.is_file():
                 with doc_path.open("rb") as doc_file:
-                    await bot.send_document(
+                    sent_msg = await bot.send_document(
                         chat_id=self_chat_id,
                         document=doc_file,
                         caption=final_text or None,
@@ -1207,7 +1263,7 @@ async def send_self_preview_message(
                         reply_markup=reply_markup,
                     )
             else:
-                await bot.send_document(
+                sent_msg = await bot.send_document(
                     chat_id=self_chat_id,
                     document=document,
                     caption=final_text or None,
@@ -1215,11 +1271,19 @@ async def send_self_preview_message(
                     reply_markup=reply_markup,
                 )
         else:
-            await bot.send_message(
+            sent_msg = await bot.send_message(
                 chat_id=self_chat_id,
                 text=final_text,
                 parse_mode=parse_mode,
                 reply_markup=reply_markup,
+            )
+        sent_mid = getattr(sent_msg, "message_id", None) if sent_msg is not None else None
+        if config is not None and isinstance(sent_mid, int):
+            await replace_previous_wo_messages(
+                bot,
+                config.schedules_file.parent,
+                f"SELF_PREVIEW:{self_chat_id}",
+                [{"chat_id": self_chat_id, "message_id": sent_mid}],
             )
         return True, None, warnings
     except TelegramError as exc:
@@ -1293,7 +1357,7 @@ async def send_scheduled_message(
     success = 0
     failed = 0
     failures: list[tuple[int | str, str]] = []
-    state_changed = False
+    pending_last_messages: dict[str, int] = {}
     numeric_uids = extract_mention_user_ids(
         expanded_message,
         mentions=job.mentions,
@@ -1332,15 +1396,6 @@ async def send_scheduled_message(
             tag_presets=tag_presets,
             uid_usernames=uid_usernames,
         )
-
-        # Anti-spam: hapus pesan pengingat sebelumnya di chat ini jika diaktifkan
-        if job.auto_delete_prev and runtime_state is not None:
-            prev_msg_id = runtime_state.get("last_messages", {}).get(job.id, {}).get(str(chat_id))
-            if isinstance(prev_msg_id, int):
-                try:
-                    await bot.delete_message(chat_id=chat_id, message_id=prev_msg_id)
-                except TelegramError:
-                    pass
 
         extra_kwargs: dict[str, Any] = {}
         if job.thread_id is not None:
@@ -1420,8 +1475,21 @@ async def send_scheduled_message(
             if job.auto_delete_prev and runtime_state is not None and sent_msg is not None:
                 sent_mid = getattr(sent_msg, "message_id", None)
                 if isinstance(sent_mid, int):
-                    runtime_state.setdefault("last_messages", {}).setdefault(job.id, {})[str(chat_id)] = sent_mid
-                    state_changed = True
+                    actual_cid = getattr(getattr(sent_msg, "chat", None), "id", None) or _normalize_chat_id(chat_id)
+                    job_prev_map = runtime_state.get("last_messages", {}).get(job.id, {})
+                    prev_candidates: list[int] = []
+                    for k in (str(chat_id), str(actual_cid)):
+                        raw_prev = job_prev_map.get(k)
+                        if isinstance(raw_prev, int):
+                            prev_candidates.append(raw_prev)
+                        elif isinstance(raw_prev, str) and raw_prev.strip().isdigit():
+                            prev_candidates.append(int(raw_prev.strip()))
+                    for prev_mid in dict.fromkeys(prev_candidates):
+                        if prev_mid != sent_mid:
+                            await _safe_delete_message(bot, actual_cid, prev_mid)
+                    pending_last_messages[str(chat_id)] = sent_mid
+                    if str(actual_cid) != str(chat_id):
+                        pending_last_messages[str(actual_cid)] = sent_mid
 
             # Cek apakah Telegram me-strip sebagian tg://user?id= (biasanya karena user tanpa @username & privasi/belum /start)
             remaining_id_links = len(
@@ -1463,8 +1531,11 @@ async def send_scheduled_message(
 
         await asyncio.sleep(0.05)
 
-    if state_changed and config is not None and runtime_state is not None:
-        save_runtime_state(config.resolved_state_file, runtime_state)
+    if pending_last_messages and config is not None:
+        async with _get_loop_lock(_STATE_FILE_LOCKS):
+            fresh_state = load_runtime_state(config.resolved_state_file)
+            fresh_state.setdefault("last_messages", {}).setdefault(job.id, {}).update(pending_last_messages)
+            save_runtime_state(config.resolved_state_file, fresh_state)
 
     if failures and config is not None and not ignore_window:
         await _notify_admins_delivery_failure(bot, config, job, failures)
@@ -4160,9 +4231,10 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         now = datetime.now(config.tzinfo)
         today_str = now.strftime("%Y-%m-%d")
 
-        state = load_runtime_state(config.resolved_state_file)
-        state.setdefault("ack_dates", {})[job_id] = today_str
-        save_runtime_state(config.resolved_state_file, state)
+        async with _get_loop_lock(_STATE_FILE_LOCKS):
+            state = load_runtime_state(config.resolved_state_file)
+            state.setdefault("ack_dates", {})[job_id] = today_str
+            save_runtime_state(config.resolved_state_file, state)
 
         append_delivery_history(
             config.resolved_history_file,
@@ -5140,14 +5212,15 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
 
                     sent_to: list[str] = []
                     matched_titles: list[str] = []
-                    sent_records: list[dict[str, int]] = []
+                    sent_records: list[dict[str, Any]] = []
                     html_caption, reply_markup = format_dispatch_caption_and_markup(final_caption)
                     for cid_str, title in matched:
                         try:
+                            target_cid = _normalize_chat_id(cid_str)
                             bio = io.BytesIO(png_bytes_local)
                             bio.name = "workorder.png"
                             sent_msg = await application.bot.send_photo(
-                                chat_id=int(cid_str),
+                                chat_id=target_cid,
                                 photo=bio,
                                 caption=html_caption,
                                 parse_mode="HTML",
@@ -5155,7 +5228,8 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
                             )
                             sent_to.append(cid_str)
                             matched_titles.append(title)
-                            sent_records.append({"chat_id": int(cid_str), "message_id": sent_msg.message_id})
+                            actual_cid = getattr(getattr(sent_msg, "chat", None), "id", None) or target_cid
+                            sent_records.append({"chat_id": actual_cid, "message_id": sent_msg.message_id})
                         except TelegramError as exc:
                             logger.warning("Gagal kirim ke channel %s (%s): %s", title, cid_str, exc)
 
@@ -5169,10 +5243,11 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
                         )[:950]
                         fb_html, fb_markup = format_dispatch_caption_and_markup(fb_cap)
                         try:
+                            fb_target = _normalize_chat_id(fallback_cid)
                             bio = io.BytesIO(png_bytes_local)
                             bio.name = "workorder.png"
                             sent_msg = await application.bot.send_photo(
-                                chat_id=int(fallback_cid),
+                                chat_id=fb_target,
                                 photo=bio,
                                 caption=fb_html,
                                 parse_mode="HTML",
@@ -5180,7 +5255,8 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
                             )
                             sent_to.append(fallback_cid)
                             matched_titles.append("Fallback Chat")
-                            sent_records.append({"chat_id": int(fallback_cid), "message_id": sent_msg.message_id})
+                            actual_fb = getattr(getattr(sent_msg, "chat", None), "id", None) or fb_target
+                            sent_records.append({"chat_id": actual_fb, "message_id": sent_msg.message_id})
                             used_fallback = True
                         except TelegramError as exc:
                             logger.error("Fallback send gagal: %s", exc)
@@ -5239,8 +5315,12 @@ def extract_wo_key(wonum: str, caption: str = "") -> str:
     clean = (wonum or "").strip().upper()
     if re.fullmatch(r"WO\d{5,}", clean):
         return clean
-    m = re.search(r"\bWO\d{5,}\b", f"{clean} {(caption or '').upper()}")
-    return m.group(0) if m else clean
+    combined = f"{clean} {(caption or '').upper()}"
+    m = re.search(r"\bWO\d{5,}\b", combined)
+    if m:
+        return m.group(0)
+    ao_m = re.search(r"(?<![A-Z0-9])(AO[A-Z0-9]{6,})", combined)
+    return ao_m.group(1) if ao_m else clean
 
 
 def format_dispatch_caption_and_markup(plain_caption: str) -> tuple[str, InlineKeyboardMarkup | None]:
@@ -5333,51 +5413,58 @@ async def replace_previous_wo_messages(
     bot: Any,
     state_dir: Path,
     wo_key: str,
-    new_sent: list[dict[str, int]],
+    new_sent: list[dict[str, Any]],
 ) -> int:
-    """Hapus otomatis kiriman Telegram sebelumnya untuk WONUM yang sama, lalu simpan message_id terbaru."""
+    """Hapus otomatis kiriman Telegram sebelumnya untuk kunci yang sama (pribadi/grup/channel/@username), lalu simpan message_id terbaru."""
     if not wo_key or not new_sent:
         return 0
     store_path = state_dir / "wo_dispatch_messages.json"
-    data: dict[str, list[dict[str, int]]] = {}
-    if store_path.exists():
-        try:
-            loaded = json.loads(store_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except Exception:
-            data = {}
-
-    new_pairs = {(int(r["chat_id"]), int(r["message_id"])) for r in new_sent}
-    prev_list = data.pop(wo_key, [])
-    deleted = 0
-    if isinstance(prev_list, list):
-        for item in prev_list:
+    async with _get_loop_lock(_WO_STORE_LOCKS):
+        data: dict[str, list[dict[str, Any]]] = {}
+        if store_path.exists():
             try:
-                cid = int(item["chat_id"])
-                mid = int(item["message_id"])
+                loaded = json.loads(store_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+
+        normalized_new: list[dict[str, Any]] = []
+        for r in new_sent:
+            try:
+                normalized_new.append({"chat_id": _normalize_chat_id(r["chat_id"]), "message_id": int(r["message_id"])})
             except Exception:
                 continue
-            if (cid, mid) in new_pairs:
-                continue
-            try:
-                await bot.delete_message(chat_id=cid, message_id=mid)
-                deleted += 1
-            except TelegramError:
-                pass
+        if not normalized_new:
+            return 0
 
-    data[wo_key] = [{"chat_id": int(r["chat_id"]), "message_id": int(r["message_id"])} for r in new_sent]
-    # Batasi maksimal 500 WONUM terakhir agar file tetap ringan
-    if len(data) > 500:
-        keys_to_drop = list(data.keys())[:-500]
-        for k in keys_to_drop:
-            data.pop(k, None)
-    try:
-        store_path.parent.mkdir(parents=True, exist_ok=True)
-        store_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    except Exception as exc:
-        logger.warning("Gagal menyimpan wo_dispatch_messages.json: %s", exc)
-    return deleted
+        new_pairs = {(str(r["chat_id"]), int(r["message_id"])) for r in normalized_new}
+        prev_list = data.pop(wo_key, [])
+        deleted = 0
+        if isinstance(prev_list, list):
+            for item in prev_list:
+                try:
+                    cid = _normalize_chat_id(item["chat_id"])
+                    mid = int(item["message_id"])
+                except Exception:
+                    continue
+                if (str(cid), mid) in new_pairs:
+                    continue
+                if await _safe_delete_message(bot, cid, mid):
+                    deleted += 1
+
+        data[wo_key] = normalized_new
+        # Batasi maksimal 500 entri terakhir agar file tetap ringan
+        if len(data) > 500:
+            keys_to_drop = list(data.keys())[:-500]
+            for k in keys_to_drop:
+                data.pop(k, None)
+        try:
+            store_path.parent.mkdir(parents=True, exist_ok=True)
+            store_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("Gagal menyimpan wo_dispatch_messages.json: %s", exc)
+        return deleted
 
 
 # ==================== LIST PSB HARIAN OTOMATIS ====================
@@ -5993,19 +6080,21 @@ async def cmd_wo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 matched = find_matching_technician_channels(known_groups, tech_query, tech_query, tech_query)
                 if matched:
                     sent_titles: list[str] = []
-                    sent_records: list[dict[str, int]] = []
+                    sent_records: list[dict[str, Any]] = []
                     for cid_str, title in matched:
+                        target_cid = _normalize_chat_id(cid_str)
                         b2 = io.BytesIO(card["png_bytes"])
                         b2.name = f"{resolved_wo}.png"
                         sent_msg = await context.bot.send_photo(
-                            chat_id=int(cid_str),
+                            chat_id=target_cid,
                             photo=b2,
                             caption=html_caption,
                             parse_mode="HTML",
                             reply_markup=reply_markup,
                         )
                         sent_titles.append(title)
-                        sent_records.append({"chat_id": int(cid_str), "message_id": sent_msg.message_id})
+                        actual_cid = getattr(getattr(sent_msg, "chat", None), "id", None) or target_cid
+                        sent_records.append({"chat_id": actual_cid, "message_id": sent_msg.message_id})
                     await replace_previous_wo_messages(
                         context.bot,
                         config.schedules_file.parent,
