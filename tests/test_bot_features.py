@@ -809,4 +809,61 @@ async def test_antispam_works_across_private_group_channel_username_and_retries(
     bot_prev.delete_message.assert_awaited_once_with(chat_id=217411824, message_id=701)
 
 
+@pytest.mark.anyio
+async def test_register_jobs_skips_expired_date_and_editdiv_callback_works(tmp_path) -> None:
+    from telegram.error import BadRequest
+    from bot import handle_menu_callback, register_jobs
+
+    cfg = BotConfig(bot_token="dummy", admin_ids={217411824}, schedules_file=tmp_path / "schedules.json")
+    added: list[str] = []
+    fake_scheduler = SimpleNamespace(
+        remove_all_jobs=lambda: added.clear(),
+        add_job=lambda *a, **kw: added.append(kw["id"]),
+        get_jobs=lambda: [],
+    )
+    past_job = ScheduleJob(id="exp_1", name="Expired", trigger="date", run_at="2020-01-01 08:00:00", chat_ids=[123], message="Lama")
+    active_job = ScheduleJob(id="ok_1", name="Active", trigger="interval", minutes=60, chat_ids=[123], message="Aktif")
+
+    count = register_jobs(fake_scheduler, None, [past_job, active_job], cfg)
+    assert count == 1
+    assert added == ["ok_1"]
+
+    # Callback editdiv:<div_name>:<job_id> di luar ConversationHandler (setelah edit pesan/target/tag)
+    save_schedules(cfg.schedules_file, [active_job])
+    fake_query = SimpleNamespace(
+        data="editdiv:provisioning:ok_1",
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+        message=None,
+    )
+    fake_update = SimpleNamespace(
+        callback_query=fake_query,
+        effective_user=SimpleNamespace(id=217411824),
+        effective_chat=SimpleNamespace(id=217411824, type="private"),
+    )
+    fake_ctx = SimpleNamespace(
+        bot_data={"config": cfg, "scheduler": fake_scheduler, "jobs": [active_job]},
+        user_data={},
+        bot=AsyncMock(),
+    )
+    await handle_menu_callback(fake_update, fake_ctx)
+    assert active_job.division == "provisioning"
+    fake_query.edit_message_text.assert_awaited_once()
+
+    # Klik Refresh prov:psblist saat konten tidak berubah tidak boleh melempar BadRequest
+    fake_query2 = SimpleNamespace(
+        data="prov:psblist",
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(side_effect=BadRequest("Message is not modified")),
+        message=None,
+    )
+    fake_update2 = SimpleNamespace(
+        callback_query=fake_query2,
+        effective_user=SimpleNamespace(id=217411824),
+        effective_chat=SimpleNamespace(id=217411824, type="private"),
+    )
+    await handle_menu_callback(fake_update2, fake_ctx)
+
+
+
 

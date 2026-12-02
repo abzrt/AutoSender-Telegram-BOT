@@ -1564,7 +1564,7 @@ def register_jobs(
         trigger = build_trigger(job, config.tzinfo)
         if job.trigger == "date":
             next_fire = trigger.get_next_fire_time(None, now)
-            if next_fire is None:
+            if next_fire is None or next_fire <= now:
                 logger.info("Melewati jadwal tanggal yang sudah lewat: %s (%s)", job.id, job.run_at)
                 continue
 
@@ -3325,9 +3325,9 @@ async def _apply_edited_target(
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📦 Ke Provisioning", callback_data="editdiv:provisioning"),
-                InlineKeyboardButton("🛠️ Ke Assurance", callback_data="editdiv:assurance"),
-                InlineKeyboardButton("🔧 Ke Maintenance", callback_data="editdiv:maintenance"),
+                InlineKeyboardButton("📦 Ke Provisioning", callback_data=f"editdiv:provisioning:{matched.id}"),
+                InlineKeyboardButton("🛠️ Ke Assurance", callback_data=f"editdiv:assurance:{matched.id}"),
+                InlineKeyboardButton("🔧 Ke Maintenance", callback_data=f"editdiv:maintenance:{matched.id}"),
             ],
             [
                 InlineKeyboardButton("👤 Tes ke Diri Sendiri", callback_data=f"job:testself:{matched.id}"),
@@ -3507,9 +3507,9 @@ async def _apply_edited_mentions(
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📦 Ke Provisioning", callback_data="editdiv:provisioning"),
-                InlineKeyboardButton("🛠️ Ke Assurance", callback_data="editdiv:assurance"),
-                InlineKeyboardButton("🔧 Ke Maintenance", callback_data="editdiv:maintenance"),
+                InlineKeyboardButton("📦 Ke Provisioning", callback_data=f"editdiv:provisioning:{matched.id}"),
+                InlineKeyboardButton("🛠️ Ke Assurance", callback_data=f"editdiv:assurance:{matched.id}"),
+                InlineKeyboardButton("🔧 Ke Maintenance", callback_data=f"editdiv:maintenance:{matched.id}"),
             ],
             [
                 InlineKeyboardButton("👤 Tes ke Diri Sendiri", callback_data=f"job:testself:{matched.id}"),
@@ -3577,9 +3577,9 @@ async def edit_save_message(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📦 Ke Provisioning", callback_data="editdiv:provisioning"),
-                InlineKeyboardButton("🛠️ Ke Assurance", callback_data="editdiv:assurance"),
-                InlineKeyboardButton("🔧 Ke Maintenance", callback_data="editdiv:maintenance"),
+                InlineKeyboardButton("📦 Ke Provisioning", callback_data=f"editdiv:provisioning:{matched.id}"),
+                InlineKeyboardButton("🛠️ Ke Assurance", callback_data=f"editdiv:assurance:{matched.id}"),
+                InlineKeyboardButton("🔧 Ke Maintenance", callback_data=f"editdiv:maintenance:{matched.id}"),
             ],
             [
                 InlineKeyboardButton("👤 Tes ke Diri Sendiri", callback_data=f"job:testself:{matched.id}"),
@@ -4301,26 +4301,30 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if data == "prov:psblist":
         psb_text = format_psb_daily_list(config.schedules_file.parent, config.tzinfo)
-        await query.edit_message_text(
-            f"<pre>{html.escape(psb_text)}</pre>",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(
-                [
+        try:
+            await query.edit_message_text(
+                f"<pre>{html.escape(psb_text)}</pre>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
                     [
-                        InlineKeyboardButton("🔄 Refresh", callback_data="prov:psblist"),
-                        InlineKeyboardButton("📥 Sync Channel", callback_data="prov:psblist:sync"),
-                    ],
-                    [
-                        InlineKeyboardButton("📤 Kirim ke Chat", callback_data="prov:psblist:send"),
-                        InlineKeyboardButton("🗑️ Reset Hari Ini", callback_data="prov:psblist:reset"),
-                    ],
-                    [
-                        InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
-                        InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
-                    ],
-                ]
-            ),
-        )
+                        [
+                            InlineKeyboardButton("🔄 Refresh", callback_data="prov:psblist"),
+                            InlineKeyboardButton("📥 Sync Channel", callback_data="prov:psblist:sync"),
+                        ],
+                        [
+                            InlineKeyboardButton("📤 Kirim ke Chat", callback_data="prov:psblist:send"),
+                            InlineKeyboardButton("🗑️ Reset Hari Ini", callback_data="prov:psblist:reset"),
+                        ],
+                        [
+                            InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
+                            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                        ],
+                    ]
+                ),
+            )
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
         return
 
     if data == "prov:psblist:sync":
@@ -4372,8 +4376,9 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 [
                     [
                         InlineKeyboardButton("🔄 Refresh", callback_data="prov:psblist"),
-                        InlineKeyboardButton("📤 Kirim ke Chat", callback_data="prov:psblist:send"),
+                        InlineKeyboardButton("📥 Sync Channel", callback_data="prov:psblist:sync"),
                     ],
+                    [InlineKeyboardButton("📤 Kirim ke Chat", callback_data="prov:psblist:send")],
                     [
                         InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
                         InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
@@ -4404,24 +4409,28 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if len(ch_lines) > 20:
             ch_preview += f"\n<i>...dan {len(ch_lines) - 20} channel lainnya.</i>"
 
-        await query.edit_message_text(
-            "<b>🖥️ Status WFM FLOW Standalone</b>\n\n"
-            f"• Sesi FLOW: <b>{ses_lbl}</b>\n"
-            f"• Keep-Alive Terakhir: <code>{html.escape(str(st.get('last_keepalive_at', '-')))}</code>\n"
-            f"• Dispatch Hari Ini: <b>{st.get('dispatches_today', 0)}</b> WO\n"
-            f"• Channel/Grup Terdeteksi: <b>{len(ch_lines)}</b>\n\n"
-            f"<b>Daftar Channel Teknisi:</b>\n{ch_preview}",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [InlineKeyboardButton("🔄 Refresh Status", callback_data="prov:wfmstatus")],
+        try:
+            await query.edit_message_text(
+                "<b>🖥️ Status WFM FLOW Standalone</b>\n\n"
+                f"• Sesi FLOW: <b>{ses_lbl}</b>\n"
+                f"• Keep-Alive Terakhir: <code>{html.escape(str(st.get('last_keepalive_at', '-')))}</code>\n"
+                f"• Dispatch Hari Ini: <b>{st.get('dispatches_today', 0)}</b> WO\n"
+                f"• Channel/Grup Terdeteksi: <b>{len(ch_lines)}</b>\n\n"
+                f"<b>Daftar Channel Teknisi:</b>\n{ch_preview}",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
                     [
-                        InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
-                        InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
-                    ],
-                ]
-            ),
-        )
+                        [InlineKeyboardButton("🔄 Refresh Status", callback_data="prov:wfmstatus")],
+                        [
+                            InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
+                            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                        ],
+                    ]
+                ),
+            )
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
         return
 
     if data == "menu:ading":
@@ -4528,16 +4537,20 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 mapping_lines.append(f"{tech_name}={ch_id}")
 
         block = "\n".join(mapping_lines)
-        await query.edit_message_text(
-            "<b>👷 Mapping Channel &amp; ID Pribadi Teknisi (ADING)</b>\n\n"
-            "Salin blok di bawah ke menu <b>Pengaturan WFM → Mapping Teknisi</b> di ADING Mobile "
-            "(format: <code>NAMA=CHANNEL_ID,ID_PRIBADI</code>):\n\n"
-            f"<pre>{html.escape(block)}</pre>\n\n"
-            "<i>Tips: pastikan <code>@biarndalupa_bot</code> sudah jadi Admin di semua channel teknisi "
-            "dan masing-masing teknisi sudah klik /start di bot agar pesan pribadi bisa terkirim.</i>",
-            parse_mode="HTML",
-            reply_markup=build_ading_menu_keyboard(),
-        )
+        try:
+            await query.edit_message_text(
+                "<b>👷 Mapping Channel &amp; ID Pribadi Teknisi (ADING)</b>\n\n"
+                "Salin blok di bawah ke menu <b>Pengaturan WFM → Mapping Teknisi</b> di ADING Mobile "
+                "(format: <code>NAMA=CHANNEL_ID,ID_PRIBADI</code>):\n\n"
+                f"<pre>{html.escape(block)}</pre>\n\n"
+                "<i>Tips: pastikan <code>@biarndalupa_bot</code> sudah jadi Admin di semua channel teknisi "
+                "dan masing-masing teknisi sudah klik /start di bot agar pesan pribadi bisa terkirim.</i>",
+                parse_mode="HTML",
+                reply_markup=build_ading_menu_keyboard(),
+            )
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
         return
 
     if data == "ading:test":
@@ -4570,7 +4583,6 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if data == "assur:closing:send":
             chat = update.effective_chat
             if chat:
-                await query.answer("⏳ Mengirim List Closing terbaru...", show_alert=False)
                 rep = await fetch_assurance_closing_report(
                     config.tzinfo,
                     detail=True,
@@ -4590,10 +4602,14 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             return
 
         if force_live:
-            await query.edit_message_text(
-                "⏳ <b>Menyinkronkan List Closing Tiket dari 3 grup Assurance (Area 1, 2, 3)...</b>",
-                parse_mode="HTML",
-            )
+            try:
+                await query.edit_message_text(
+                    "⏳ <b>Menyinkronkan List Closing Tiket dari 3 grup Assurance (Area 1, 2, 3)...</b>",
+                    parse_mode="HTML",
+                )
+            except BadRequest as exc:
+                if "Message is not modified" not in str(exc):
+                    raise
         rep = await fetch_assurance_closing_report(
             config.tzinfo,
             detail=is_detail,
@@ -4609,23 +4625,27 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             if is_detail
             else InlineKeyboardButton("📄 Rincian INC", callback_data="assur:closing:detail")
         )
-        await query.edit_message_text(
-            f"<pre>{html.escape(disp)}</pre>",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(
-                [
+        try:
+            await query.edit_message_text(
+                f"<pre>{html.escape(disp)}</pre>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
                     [
-                        InlineKeyboardButton("🔄 Refresh", callback_data=refresh_cb),
-                        toggle_btn,
-                    ],
-                    [InlineKeyboardButton("📤 Kirim ke Chat Ini", callback_data="assur:closing:send")],
-                    [
-                        InlineKeyboardButton("⬅️ Kembali ke Assurance", callback_data="menu:assurance"),
-                        InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
-                    ],
-                ]
-            ),
-        )
+                        [
+                            InlineKeyboardButton("🔄 Refresh", callback_data=refresh_cb),
+                            toggle_btn,
+                        ],
+                        [InlineKeyboardButton("📤 Kirim ke Chat Ini", callback_data="assur:closing:send")],
+                        [
+                            InlineKeyboardButton("⬅️ Kembali ke Assurance", callback_data="menu:assurance"),
+                            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                        ],
+                    ]
+                ),
+            )
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
         return
 
     if data == "menu:assurance":
@@ -4960,6 +4980,32 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             parse_mode="HTML",
             reply_markup=markup,
         )
+        return
+
+    if data.startswith("editdiv:"):
+        parts = data.split(":", 2)
+        target_div = parts[1].strip().lower() if len(parts) >= 2 else ""
+        target_job_id = parts[2].strip() if len(parts) >= 3 else ""
+        if target_div in DIVISION_LABELS and target_job_id:
+            jobs = context.bot_data.get("jobs", [])
+            matched = next((j for j in jobs if j.id == target_job_id), None)
+            if not matched:
+                await query.edit_message_text("Jadwal tidak ditemukan.", reply_markup=build_main_menu_keyboard())
+                return
+            matched.division = target_div
+            save_schedules(config.schedules_file, jobs)
+            context.bot_data["jobs"] = jobs
+            await query.edit_message_text(
+                f"✅ Jadwal <b>{html.escape(matched.name)}</b> (<code>{matched.id}</code>) "
+                f"berhasil dipindahkan ke divisi <b>{DIVISION_LABELS[target_div]}</b>!",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton(f"📋 Lihat Jadwal {DIVISION_LABELS[target_div]}", callback_data=f"menu:list:{target_div}")],
+                        [InlineKeyboardButton("⬅️ Kembali ke Menu Awal", callback_data="menu:home")],
+                    ]
+                ),
+            )
 
 
 async def edit_set_division(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -5129,7 +5175,11 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
                     cfg = application.bot_data["config"]
 
                     async def _run_assur() -> dict[str, Any]:
-                        rep = await fetch_assurance_closing_report(cfg.tzinfo, detail=detail_mode)
+                        rep = await fetch_assurance_closing_report(
+                            cfg.tzinfo,
+                            detail=detail_mode,
+                            state_dir=cfg.schedules_file.parent,
+                        )
                         if send_cid:
                             out_txt = rep["text"] if len(rep["text"]) <= 4000 else rep["summary_text"]
                             sent = await application.bot.send_message(chat_id=int(send_cid), text=out_txt)
@@ -6152,7 +6202,7 @@ async def post_init(application: Application) -> None:
             except TelegramError:
                 pass
 
-    asyncio.create_task(
+    t_wfm = asyncio.create_task(
         application.bot_data["wfm_worker"].start_keep_alive_loop(600, on_disconnect_cb=_on_wfm_disconnect)
     )
 
@@ -6167,7 +6217,7 @@ async def post_init(application: Application) -> None:
                 logger.debug("[PSB] Auto-sync skipped: %s", exc)
             await asyncio.sleep(600)
 
-    asyncio.create_task(_psb_auto_sync_loop())
+    t_psb = asyncio.create_task(_psb_auto_sync_loop())
 
     async def _assur_auto_sync_loop() -> None:
         await asyncio.sleep(40)
@@ -6192,7 +6242,8 @@ async def post_init(application: Application) -> None:
                 logger.debug("[ASSUR] Auto-sync skipped: %s", exc)
             await asyncio.sleep(300)
 
-    asyncio.create_task(_assur_auto_sync_loop())
+    t_assur = asyncio.create_task(_assur_auto_sync_loop())
+    application.bot_data["bg_tasks"] = [t_wfm, t_psb, t_assur]
     start_ading_http_bridge(application, asyncio.get_running_loop())
     ensure_schedules_file(config.schedules_file)
     jobs = load_schedules(config.schedules_file)
@@ -6280,6 +6331,9 @@ async def post_init(application: Application) -> None:
 
 
 async def post_shutdown(application: Application) -> None:
+    for task in application.bot_data.get("bg_tasks", []):
+        if not task.done():
+            task.cancel()
     scheduler: AsyncIOScheduler | None = application.bot_data.get("scheduler")
     if scheduler and scheduler.running:
         scheduler.shutdown(wait=False)
@@ -6302,7 +6356,8 @@ def run_check(schedules_override: str | None = None) -> int:
         trigger = build_trigger(job, config.tzinfo)
         next_fire = trigger.get_next_fire_time(None, now)
         status = "AKTIF" if job.enabled else "NONAKTIF"
-        next_str = next_fire.strftime("%Y-%m-%d %H:%M:%S %Z") if next_fire else "SUDAH LEWAT"
+        is_valid_next = bool(next_fire and (job.trigger != "date" or next_fire > now))
+        next_str = next_fire.strftime("%Y-%m-%d %H:%M:%S %Z") if is_valid_next else "SUDAH LEWAT"
         print(f"[{status}] {job.id} ({job.name})")
         print(f"  Trigger   : {trigger}")
         print(f"  Target    : {job.chat_ids}")
@@ -6445,7 +6500,10 @@ def main() -> None:
             CallbackQueryHandler(wiz_cancel, pattern=r"^wiz:cancel$"),
             CommandHandler("cancel", wiz_cancel),
             CommandHandler(["start", "help", "menu"], wiz_fallback_menu),
-            CallbackQueryHandler(wiz_fallback_callback, pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:)"),
+            CallbackQueryHandler(
+                wiz_fallback_callback,
+                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|prov:|assur:|ading:|editdiv:)",
+            ),
         ],
         allow_reentry=True,
         per_message=False,
