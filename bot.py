@@ -110,7 +110,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     ONT_ASK_NUMBER,
     OPS_ASK_QUERY,
     OPS_FILTER_TECH,
-) = range(21)
+    OPS_ASK_REASON,
+) = range(22)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -4355,9 +4356,48 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             if not (0 <= idx < len(techs)):
                 return
             chosen = techs[idx]
+            sess["chosen"] = chosen
+            page_now = max(0, int(sess.get("page") or 0))
+            await query.edit_message_text(
+                "📝 <b>Konfirmasi Assign Lensa Ops</b>\n\n"
+                f"📋 Order: <code>{html.escape(str(sess.get('query') or ''))}</code>\n"
+                f"🏢 STO: <code>{html.escape(str(sess.get('sto') or '-'))}</code>\n"
+                f"👷 Teknisi: <b>{html.escape(chosen['label'])}</b>\n\n"
+                "Pilih cepat <b>Alasan Reassign</b> atau ketik alasan sendiri:",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("✅ Assign (Alasan: ganti)", callback_data="ops:confirm:ganti"),
+                        ],
+                        [
+                            InlineKeyboardButton("✅ Assign (Alasan: redistribusi)", callback_data="ops:confirm:redistribusi"),
+                        ],
+                        [
+                            InlineKeyboardButton("✍️ Ketik Alasan Sendiri", callback_data="ops:reason"),
+                            InlineKeyboardButton("⬅️ Pilih Teknisi Lain", callback_data=f"ops:page:{page_now}"),
+                        ],
+                    ]
+                ),
+            )
+        return
+
+    if data.startswith("ops:confirm:"):
+        chat = update.effective_chat
+        if chat:
+            sess = context.bot_data.get("ops_pending", {}).get(chat.id)
+            chosen = sess.get("chosen") if sess else None
+            if not sess or not chosen:
+                await query.edit_message_text(
+                    "Sesi Assign Lensa Ops sudah berakhir. Mulai lagi dengan /assign.",
+                    reply_markup=build_back_menu_keyboard(),
+                )
+                return
+            reason_text = data.split(":", 2)[2].strip() or "ganti"
             await query.edit_message_text(
                 f"⏳ <b>Menugaskan</b> <code>{html.escape(str(sess.get('query') or ''))}</code> "
-                f"ke <b>{html.escape(chosen['label'])}</b> via Lensa Ops...",
+                f"ke <b>{html.escape(chosen['label'])}</b>\n"
+                f"📝 Alasan: <code>{html.escape(reason_text)}</code>...",
                 parse_mode="HTML",
             )
             _spawn_ops_assign_task(
@@ -4370,6 +4410,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 chosen["value"],
                 chosen["label"],
                 origin=str(sess.get("origin") or "prov"),
+                reason=reason_text,
             )
         return
 
@@ -6585,8 +6626,9 @@ def _spawn_ops_assign_task(
     tech_label: str,
     *,
     origin: str = "prov",
+    reason: str = "ganti",
 ) -> None:
-    """Jalankan POST /api/reassign-manual/reassign di background."""
+    """Jalankan Assign / Reassign Lensa Ops (Lensa Core w_dispatch_list / fallback reassign-manual) di background."""
     config: BotConfig = context.bot_data["config"]
     worker: OpsAssignWorker = context.bot_data.setdefault("ops_worker", OpsAssignWorker(config.schedules_file.parent))
 
@@ -6596,9 +6638,10 @@ def _spawn_ops_assign_task(
     async def _run() -> None:
         back_cb = "menu:assurance" if origin == "assur" else "menu:provisioning"
         back_lbl = "⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning"
+        clean_reason = (reason or "ganti").strip()[:500] or "ganti"
         try:
-            res = await worker.assign_order(order_data, tech_nik, _notify_otp)
-            resp_preview = str(res.get("response") or "Berhasil reassign").strip()
+            res = await worker.assign_order(order_data, tech_nik, _notify_otp, reason=clean_reason)
+            resp_preview = str(res.get("response") or "Berhasil di-assign").strip()
             if len(resp_preview) > 250:
                 resp_preview = resp_preview[:247] + "..."
             msg_html = (
@@ -6606,6 +6649,7 @@ def _spawn_ops_assign_task(
                 f"📋 Order: <code>{html.escape(query_text)}</code>\n"
                 f"🏢 STO: <code>{html.escape(sto or '-')}</code>\n"
                 f"👷 Teknisi: <b>{html.escape(tech_label)}</b> (<code>{html.escape(tech_nik)}</code>)\n"
+                f"📝 Alasan: <code>{html.escape(clean_reason)}</code>\n"
                 f"📌 Respon: <code>{html.escape(resp_preview)}</code>"
             )
             markup = InlineKeyboardMarkup(
@@ -6728,6 +6772,77 @@ async def ops_receive_filter(update: Update, context: ContextTypes.DEFAULT_TYPE)
     sess["page"] = 0
     text, markup = _render_ops_picker_view(sess)
     await update.message.reply_html(text, reply_markup=markup)
+    return ConversationHandler.END
+
+
+async def ops_reason_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+    await query.answer()
+    chat = update.effective_chat
+    sess = context.bot_data.get("ops_pending", {}).get(chat.id) if chat else None
+    chosen = sess.get("chosen") if sess else None
+    if not sess or not chosen:
+        await query.edit_message_text(
+            "Sesi Assign Lensa Ops sudah berakhir. Mulai lagi dengan /assign.",
+            reply_markup=build_back_menu_keyboard(),
+        )
+        return ConversationHandler.END
+    await query.edit_message_text(
+        "✍️ <b>Alasan Reassign (Lensa Ops)</b>\n\n"
+        f"📋 Order: <code>{html.escape(str(sess.get('query') or ''))}</code>\n"
+        f"👷 Teknisi: <b>{html.escape(chosen['label'])}</b>\n\n"
+        "Silakan ketik <b>Alasan Reassign</b> (maks. 500 karakter, misal: <code>ganti</code>):",
+        parse_mode="HTML",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return OPS_ASK_REASON
+
+
+async def ops_receive_reason(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_chat:
+        return OPS_ASK_REASON
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+
+    sess = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id)
+    chosen = sess.get("chosen") if sess else None
+    if not sess or not chosen:
+        await update.message.reply_html(
+            "Sesi Assign Lensa Ops sudah berakhir. Mulai lagi dengan /assign.",
+            reply_markup=build_back_menu_keyboard(),
+        )
+        return ConversationHandler.END
+
+    reason_text = update.message.text.strip()[:500]
+    if not reason_text:
+        await update.message.reply_text("Alasan reassign tidak boleh kosong. Ketik alasan Anda:")
+        return OPS_ASK_REASON
+
+    status_msg = await update.message.reply_html(
+        f"⏳ <b>Menugaskan</b> <code>{html.escape(str(sess.get('query') or ''))}</code> "
+        f"ke <b>{html.escape(chosen['label'])}</b>\n"
+        f"📝 Alasan: <code>{html.escape(reason_text)}</code>..."
+    )
+    _spawn_ops_assign_task(
+        context,
+        update.effective_chat.id,
+        status_msg,
+        sess["order"],
+        str(sess.get("query") or ""),
+        str(sess.get("sto") or ""),
+        chosen["value"],
+        chosen["label"],
+        origin=str(sess.get("origin") or "prov"),
+        reason=reason_text,
+    )
     return ConversationHandler.END
 
 
@@ -7025,6 +7140,7 @@ def main() -> None:
             CommandHandler(["ukuront", "ukur"], cmd_ukuront),
             CallbackQueryHandler(ops_assign_start, pattern=r"^ops:assign:(prov|assur)$"),
             CallbackQueryHandler(ops_filter_start, pattern=r"^ops:filter$"),
+            CallbackQueryHandler(ops_reason_start, pattern=r"^ops:reason$"),
             CommandHandler(["assign", "reassign"], cmd_assign),
         ],
         states={
@@ -7123,6 +7239,9 @@ def main() -> None:
             OPS_FILTER_TECH: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, ops_receive_filter),
             ],
+            OPS_ASK_REASON: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, ops_receive_reason),
+            ],
         },
         fallbacks=[
             CallbackQueryHandler(wiz_cancel, pattern=r"^wiz:cancel$"),
@@ -7130,7 +7249,7 @@ def main() -> None:
             CommandHandler(["start", "help", "menu"], wiz_fallback_menu),
             CallbackQueryHandler(
                 wiz_fallback_callback,
-                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|filter$))ops:)",
+                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|filter$|reason$))ops:)",
             ),
         ],
         allow_reentry=True,

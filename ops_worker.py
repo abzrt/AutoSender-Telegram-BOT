@@ -36,6 +36,8 @@ import httpx
 logger = logging.getLogger("telegram-autosender.ops")
 
 OPS_BASE_URL = "https://ops.tacc.id"
+LENSACORE_BASE_URL = "https://lensa-one.tacc.id:8024"
+LENSACORE_WIDGET_ID = "w_dispatch_list"
 
 
 def generate_totp_code(secret_b32: str, *, for_time: int | None = None, step: int = 30, digits: int = 6) -> str:
@@ -73,23 +75,43 @@ def format_ops_order_summary_html(query_text: str, order_data: dict[str, Any], s
         "Order Code",
         "WONUM",
         "Wonum",
+        "wonum",
+        "parent_wonum",
         "Incident",
         "Ticket ID",
+        "external_id",
+        "ticket_id",
         "SC Order No",
+        "scorderno",
         "Work Zone",
+        "work_zone",
         "STO",
+        "sto",
         "Service Number",
+        "service_num",
+        "servicenum",
         "No Internet",
         "Customer Name",
+        "customer_type",
+        "customer_segment",
         "Contact Number",
         "Address",
         "Service Address",
         "Status",
+        "status",
+        "detail_status",
+        "booking_date",
+        "bookingdate",
         "Status Date",
         "Assigned",
         "Technician",
         "Teknisi",
+        "chief",
+        "chief_name",
         "Labor",
+        "labor",
+        "summary",
+        "description",
     )
     lines = [
         f"<b>📋 Detail Order Lensa Ops</b> (<code>{html.escape(query_text)}</code>)",
@@ -109,7 +131,7 @@ def format_ops_order_summary_html(query_text: str, order_data: dict[str, Any], s
     # Tambahkan field penting lain jika ringkasan masih sedikit
     if len(field_lines) < 8:
         for k, v in order_data.items():
-            if k in shown or v in (None, "") or isinstance(v, (dict, list)):
+            if str(k).startswith("_") or k in shown or v in (None, "") or isinstance(v, (dict, list)):
                 continue
             val = str(v).strip()
             if not val:
@@ -137,6 +159,9 @@ class OpsAssignWorker:
         self.session_active: bool = False
         self.last_keepalive_at: str = "-"
         self._disconnect_notified: bool = False
+        self._lc_token: str = ""
+        self._lc_token_exp: float = 0.0
+        self._lc_allowed_areas: list[str] = []
 
     def _now_wita(self) -> datetime:
         return datetime.now(timezone(timedelta(hours=8)))
@@ -338,12 +363,205 @@ class OpsAssignWorker:
             return
         await self._perform_login_and_otp(client, notify_otp_cb)
 
+    async def _get_lensacore_session(
+        self,
+        client: httpx.AsyncClient,
+        notify_otp_cb: Callable[[str], Awaitable[None]] | None,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[str, list[str]]:
+        """Ambil session_token Lensa Core (lensa-one.tacc.id:8024) + daftar STO yang diizinkan."""
+        if not force_refresh and self._lc_token and time.time() < self._lc_token_exp - 60:
+            return self._lc_token, list(self._lc_allowed_areas or ["NNK", "SNY"])
+
+        r = await client.get("/lensacore/session", headers={"Accept": "application/json"})
+        if r.status_code in (302, 401, 419):
+            await self._perform_login_and_otp(client, notify_otp_cb)
+            r = await client.get("/lensacore/session", headers={"Accept": "application/json"})
+        if r.status_code != 200:
+            raise RuntimeError(f"Gagal mengambil sesi Lensa Core (HTTP {r.status_code}).")
+
+        data = r.json()
+        tok = str(data.get("session_token") or "").strip()
+        if not tok:
+            raise RuntimeError("Token sesi Lensa Core kosong.")
+
+        allowed_areas: list[str] = []
+        exp_ts = time.time() + float(data.get("expires_in") or 1800)
+        try:
+            parts = tok.removeprefix("sess_").split(".")
+            if len(parts) >= 2:
+                pad = "=" * (-len(parts[1]) % 4)
+                payload = json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8", errors="replace"))
+                if isinstance(payload.get("allowed_area_ids"), list):
+                    allowed_areas = [str(a).strip().upper() for a in payload["allowed_area_ids"] if str(a).strip()]
+                raw_exp = payload.get("exp")
+                if isinstance(raw_exp, (int, float)):
+                    exp_ts = float(raw_exp) / 1000.0 if raw_exp > 1e12 else float(raw_exp)
+        except Exception:
+            pass
+
+        self._lc_token = tok
+        self._lc_token_exp = exp_ts
+        self._lc_allowed_areas = allowed_areas or ["NNK", "SNY"]
+        return self._lc_token, list(self._lc_allowed_areas)
+
+    @staticmethod
+    def _build_lensacore_techs(widget_data: dict[str, Any]) -> list[dict[str, str]]:
+        """Susun daftar teknisi dari w_dispatch_list (teknisi STO lokal dulu, lalu reassign_technicians)."""
+        seen: set[str] = set()
+        result: list[dict[str, str]] = []
+        for bucket in ("technicians", "reassign_technicians"):
+            items = widget_data.get(bucket) or []
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                nik = str(item.get("nik") or "").strip()
+                if not nik or nik in seen:
+                    continue
+                seen.add(nik)
+                name = str(item.get("name") or nik).strip()
+                utype = str(item.get("user_type") or item.get("unit") or "").strip()
+                short_tag = utype.replace("TEKNISI_", "")[:12]
+                label = f"{name} - {nik}" + (f" [{short_tag}]" if short_tag else "")
+                result.append({"value": nik, "label": label})
+        return result
+
+    async def _search_order_lensacore(
+        self,
+        client: httpx.AsyncClient,
+        clean_q: str,
+        notify_otp_cb: Callable[[str], Awaitable[None]] | None,
+    ) -> dict[str, Any] | None:
+        """Cari WO Fulfillment / INC Assurance langsung di Lensa Core (w_dispatch_list)."""
+        tok, areas = await self._get_lensacore_session(client, notify_otp_cb)
+        hdrs = {
+            "Authorization": f"Bearer {tok}",
+            "Content-Type": "application/json",
+            "Origin": OPS_BASE_URL,
+            "Referer": f"{OPS_BASE_URL}/",
+        }
+        widget_by_sto: dict[str, dict[str, Any]] = {}
+        async with httpx.AsyncClient(base_url=LENSACORE_BASE_URL, timeout=30.0, headers=hdrs) as lc:
+            # 1. Cari pada daftar aktif (WO Fulfillment & WO Assurance) per STO yang diizinkan
+            for sto in areas:
+                rw = await lc.get(
+                    f"/api/widgets/{LENSACORE_WIDGET_ID}",
+                    params={"area_id": sto, "include_workorders": "1", "include_assurance": "1"},
+                )
+                if rw.status_code in (401, 403):
+                    tok, areas = await self._get_lensacore_session(client, notify_otp_cb, force_refresh=True)
+                    lc.headers["Authorization"] = f"Bearer {tok}"
+                    rw = await lc.get(
+                        f"/api/widgets/{LENSACORE_WIDGET_ID}",
+                        params={"area_id": sto, "include_workorders": "1", "include_assurance": "1"},
+                    )
+                if rw.status_code != 200:
+                    continue
+                wd = (rw.json() or {}).get("widget", {}).get("data", {})
+                if not isinstance(wd, dict):
+                    continue
+                widget_by_sto[sto] = wd
+
+                for item in wd.get("workorders") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    keys = (item.get("wonum"), item.get("parent_wonum"), item.get("scorderno"), item.get("servicenum"))
+                    if any(str(v or "").strip().upper() == clean_q for v in keys):
+                        order_sto = str(item.get("sto") or sto).strip().upper()
+                        return {
+                            "query": clean_q,
+                            "order": {**item, "_ops_kind": "ff"},
+                            "sto": order_sto,
+                            "technicians": self._build_lensacore_techs(wd),
+                        }
+
+                for item in wd.get("assurance_workorders") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    keys = (item.get("external_id"), item.get("ticket_id"), item.get("wonum"), item.get("service_num"))
+                    if any(str(v or "").strip().upper() == clean_q for v in keys):
+                        order_sto = str(item.get("work_zone") or sto).strip().upper()
+                        return {
+                            "query": clean_q,
+                            "order": {**item, "_ops_kind": "asr"},
+                            "sto": order_sto,
+                            "technicians": self._build_lensacore_techs(wd),
+                        }
+
+            # 2. Fallback outside-week lookup (dispatch_lookup_assurance / dispatch_lookup_wo)
+            is_inc = clean_q.startswith("INC")
+            lookup_body = (
+                {"action": "dispatch_lookup_assurance", "inc": clean_q}
+                if is_inc
+                else {"action": "dispatch_lookup_wo", "wonum": clean_q}
+            )
+            r_lu = await lc.post(f"/api/widgets/{LENSACORE_WIDGET_ID}/action", json=lookup_body)
+            if r_lu.status_code == 200:
+                lu = r_lu.json() or {}
+                has_hit = bool(
+                    (not lu.get("error") or lu.get("already_assigned"))
+                    and (
+                        lu.get("found")
+                        or lu.get("already_assigned")
+                        or ((lu.get("wonum") or lu.get("external_id")) and (lu.get("status") or lu.get("bookingdate") or lu.get("booking_date")))
+                    )
+                )
+                if has_hit:
+                    kind = str(lu.get("kind") or ("assurance" if is_inc else "fulfillment")).lower()
+                    order_sto = str(lu.get("workzone") or (areas[0] if areas else "NNK")).strip().upper()
+                    wd_ref = widget_by_sto.get(order_sto) or (next(iter(widget_by_sto.values()), {}))
+                    if kind == "assurance":
+                        bdate = str(lu.get("booking_date") or lu.get("bookingdate") or "")[:10]
+                        ext_id = str(lu.get("external_id") or clean_q).strip()
+                        raw_wo = str(lu.get("wonum") or "").strip()
+                        mapped_wo = "" if (not raw_wo or raw_wo.upper() == ext_id.upper() or raw_wo.upper().startswith("INC")) else raw_wo
+                        mapped = {
+                            "chief": str(lu.get("current_chief") or ""),
+                            "chief_name": lu.get("name"),
+                            "wonum": mapped_wo,
+                            "external_id": ext_id,
+                            "ticket_id": ext_id,
+                            "booking_date": bdate,
+                            "booking_id": lu.get("booking_id"),
+                            "status": str(lu.get("status") or ""),
+                            "customer_segment": lu.get("customer_segment"),
+                            "summary": lu.get("description"),
+                            "reported_date": lu.get("reported_date"),
+                            "work_zone": order_sto,
+                            "_ops_kind": "asr",
+                        }
+                    else:
+                        bdate = str(lu.get("booking_date") or lu.get("bookingdate") or "")[:10]
+                        wo_num = str(lu.get("wonum") or clean_q).strip()
+                        mapped = {
+                            "labor": str(lu.get("current_chief") or lu.get("nik") or ""),
+                            "wonum": wo_num,
+                            "parent_wonum": wo_num,
+                            "description": str(lu.get("description") or ""),
+                            "status": str(lu.get("status") or ""),
+                            "bookingdate": bdate,
+                            "chief_code": lu.get("current_chief"),
+                            "bookingid": lu.get("booking_id"),
+                            "sto": order_sto,
+                            "_ops_kind": "ff",
+                        }
+                    return {
+                        "query": clean_q,
+                        "order": mapped,
+                        "sto": order_sto,
+                        "technicians": self._build_lensacore_techs(wd_ref),
+                    }
+        return None
+
     async def search_order(
         self,
         query: str,
         notify_otp_cb: Callable[[str], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
-        """Cari WO Provisioning / INC Assurance di ops.tacc.id dan ambil daftar teknisi sesuai STO."""
+        """Cari WO Provisioning / INC Assurance di ops.tacc.id (utamakan Lensa Core w_dispatch_list) & ambil teknisi."""
         clean_q = (query or "").strip().upper()
         if not clean_q:
             raise ValueError("Nomor WO / INC tidak boleh kosong.")
@@ -351,6 +569,17 @@ class OpsAssignWorker:
         async with self._get_lock():
             client = self._get_client()
             await self._ensure_authenticated(client, notify_otp_cb)
+
+            # Utamakan Lensa Core (w_dispatch_list) agar assign mengupdate ops.tacc.id & WFMTA sekaligus
+            try:
+                lc_res = await self._search_order_lensacore(client, clean_q, notify_otp_cb)
+                if lc_res is not None:
+                    self._save_cookies_from_client(client)
+                    self.session_active = True
+                    self.last_keepalive_at = self._now_wita().strftime("%H:%M WITA")
+                    return lc_res
+            except Exception as exc:
+                logger.warning("[OPS] Pencarian Lensa Core gagal, fallback ke reassign-manual: %s", exc)
 
             r_ff = await client.post(
                 "/api/reassign-manual/ff",
@@ -413,26 +642,96 @@ class OpsAssignWorker:
         order_data: dict[str, Any],
         tech_nik: str,
         notify_otp_cb: Callable[[str], Awaitable[None]] | None = None,
+        *,
+        reason: str = "ganti",
     ) -> dict[str, Any]:
-        """Eksekusi Assign / Reassign ke teknisi pilihan di /api/reassign-manual/reassign."""
+        """Eksekusi Assign / Reassign ke teknisi pilihan via Lensa Core (WO Fulfillment/Assurance) atau reassign-manual."""
         clean_nik = (tech_nik or "").strip()
         if not order_data or not clean_nik:
             raise ValueError("Data order dan NIK teknisi wajib diisi.")
+        clean_reason = (reason or "ganti").strip()[:500] or "ganti"
 
         async with self._get_lock():
             client = self._get_client()
             await self._ensure_authenticated(client, notify_otp_cb)
 
+            ops_kind = str(order_data.get("_ops_kind") or "").lower()
+            if ops_kind in ("ff", "asr"):
+                tok, _ = await self._get_lensacore_session(client, notify_otp_cb)
+                if ops_kind == "ff":
+                    parent_wo = str(order_data.get("parent_wonum") or order_data.get("wonum") or "").strip()
+                    action_payload: dict[str, Any] = {
+                        "action": "reassign_wo",
+                        "parent": parent_wo,
+                        "wonum": parent_wo,
+                        "chief_code": order_data.get("chief_code") or None,
+                        "labor_nik": str(order_data.get("labor") or "").strip(),
+                        "new_nik": clean_nik,
+                        "reason": clean_reason,
+                    }
+                else:
+                    raw_wo = str(order_data.get("wonum") or "").strip()
+                    ext_id = str(order_data.get("external_id") or order_data.get("ticket_id") or "").strip()
+                    action_payload = {
+                        "action": "reassign_assurance_wo",
+                        "wonum": "" if raw_wo.upper().startswith("INC") else raw_wo,
+                        "external_id": ext_id,
+                        "booking_date": str(order_data.get("booking_date") or order_data.get("bookingdate") or "")[:10],
+                        "booking_id": order_data.get("booking_id") or None,
+                        "chief": str(order_data.get("chief") or order_data.get("current_chief") or "").strip(),
+                        "new_nik": clean_nik,
+                        "reason": clean_reason,
+                    }
+
+                hdrs = {
+                    "Authorization": f"Bearer {tok}",
+                    "Content-Type": "application/json",
+                    "Origin": OPS_BASE_URL,
+                    "Referer": f"{OPS_BASE_URL}/",
+                }
+                async with httpx.AsyncClient(base_url=LENSACORE_BASE_URL, timeout=30.0, headers=hdrs) as lc:
+                    r_act = await lc.post(f"/api/widgets/{LENSACORE_WIDGET_ID}/action", json=action_payload)
+                    if r_act.status_code in (401, 403):
+                        tok, _ = await self._get_lensacore_session(client, notify_otp_cb, force_refresh=True)
+                        lc.headers["Authorization"] = f"Bearer {tok}"
+                        r_act = await lc.post(f"/api/widgets/{LENSACORE_WIDGET_ID}/action", json=action_payload)
+
+                self._save_cookies_from_client(client)
+                body_txt = (r_act.text or "").strip()
+                parsed_body: Any = body_txt
+                try:
+                    parsed_body = r_act.json()
+                except Exception:
+                    pass
+                ok_flag = r_act.status_code < 400 and (not isinstance(parsed_body, dict) or parsed_body.get("ok") is not False)
+                if not ok_flag:
+                    err_msg = (
+                        (parsed_body.get("error") or parsed_body.get("message"))
+                        if isinstance(parsed_body, dict)
+                        else body_txt[:200]
+                    )
+                    raise RuntimeError(f"Reassign Lensa Ops gagal (HTTP {r_act.status_code}): {err_msg}")
+                msg_text = (
+                    (parsed_body.get("message") or "Berhasil di-assign")
+                    if isinstance(parsed_body, dict)
+                    else (body_txt or "Berhasil di-assign")
+                )
+                return {
+                    "ok": True,
+                    "status_code": r_act.status_code,
+                    "response": msg_text,
+                }
+
             r_assign = await client.post(
                 "/api/reassign-manual/reassign",
-                json={"data": order_data, "nik": clean_nik},
+                json={"data": {k: v for k, v in order_data.items() if not str(k).startswith("_")}, "nik": clean_nik},
                 headers=self._xsrf_headers(client),
             )
             if r_assign.status_code in (302, 401, 419):
                 await self._perform_login_and_otp(client, notify_otp_cb)
                 r_assign = await client.post(
                     "/api/reassign-manual/reassign",
-                    json={"data": order_data, "nik": clean_nik},
+                    json={"data": {k: v for k, v in order_data.items() if not str(k).startswith("_")}, "nik": clean_nik},
                     headers=self._xsrf_headers(client),
                 )
 
@@ -441,7 +740,7 @@ class OpsAssignWorker:
             if r_assign.status_code >= 400:
                 raise RuntimeError(f"Reassign gagal (HTTP {r_assign.status_code}): {body_txt[:200]}")
 
-            parsed_body: Any = body_txt
+            parsed_body = body_txt
             try:
                 parsed_body = r_assign.json()
             except Exception:
