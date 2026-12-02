@@ -4368,13 +4368,10 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 reply_markup=InlineKeyboardMarkup(
                     [
                         [
-                            InlineKeyboardButton("✅ Assign (Alasan: ganti)", callback_data="ops:confirm:ganti"),
+                            InlineKeyboardButton("✅ Assign / Reassign (Ganti teknisi)", callback_data="ops:confirm:Ganti teknisi"),
                         ],
                         [
-                            InlineKeyboardButton("✅ Assign (Alasan: redistribusi)", callback_data="ops:confirm:redistribusi"),
-                        ],
-                        [
-                            InlineKeyboardButton("✍️ Ketik Alasan Sendiri", callback_data="ops:reason"),
+                            InlineKeyboardButton("✍️ Ketik Alasan Lain", callback_data="ops:reason"),
                             InlineKeyboardButton("⬅️ Pilih Teknisi Lain", callback_data=f"ops:page:{page_now}"),
                         ],
                     ]
@@ -4393,7 +4390,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     reply_markup=build_back_menu_keyboard(),
                 )
                 return
-            reason_text = data.split(":", 2)[2].strip() or "ganti"
+            reason_text = data.split(":", 2)[2].strip() or "Ganti teknisi"
             await query.edit_message_text(
                 f"⏳ <b>Menugaskan</b> <code>{html.escape(str(sess.get('query') or ''))}</code> "
                 f"ke <b>{html.escape(chosen['label'])}</b>\n"
@@ -6626,7 +6623,7 @@ def _spawn_ops_assign_task(
     tech_label: str,
     *,
     origin: str = "prov",
-    reason: str = "ganti",
+    reason: str = "Ganti teknisi",
 ) -> None:
     """Jalankan Assign / Reassign Lensa Ops (Lensa Core w_dispatch_list / fallback reassign-manual) di background."""
     config: BotConfig = context.bot_data["config"]
@@ -6638,7 +6635,7 @@ def _spawn_ops_assign_task(
     async def _run() -> None:
         back_cb = "menu:assurance" if origin == "assur" else "menu:provisioning"
         back_lbl = "⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning"
-        clean_reason = (reason or "ganti").strip()[:500] or "ganti"
+        clean_reason = (reason or "Ganti teknisi").strip()[:500] or "Ganti teknisi"
         try:
             res = await worker.assign_order(order_data, tech_nik, _notify_otp, reason=clean_reason)
             resp_preview = str(res.get("response") or "Berhasil di-assign").strip()
