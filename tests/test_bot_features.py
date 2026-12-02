@@ -623,3 +623,94 @@ def test_parse_assurance_closed_message() -> None:
     assert len(gold) == 2
     assert gold[0]["sla"] == "out" and gold[0]["odp"] == "ODP-NNK-FM/059"
     assert gold[1]["sla"] == "in" and gold[1]["odp"] == "ODP-NNK-FAF/021"
+
+
+def test_extract_formatted_text_preserves_telegram_formatting() -> None:
+    import datetime
+    from telegram import Chat, Message, MessageEntity
+    from bot import _extract_formatted_text
+
+    chat = Chat(1, "private")
+    now = datetime.datetime.now()
+
+    # 1. Formatting native Telegram (bold, italic, underline, strikethrough, spoiler, code, blockquote, link)
+    msg_fmt = Message(
+        1,
+        now,
+        chat,
+        text="Bold Italic Quote Link",
+        entities=(
+            MessageEntity("bold", 0, 4),
+            MessageEntity("italic", 5, 6),
+            MessageEntity("blockquote", 12, 5),
+            MessageEntity("text_link", 18, 4, url="https://ading.web.id"),
+        ),
+    )
+    extracted = _extract_formatted_text(msg_fmt)
+    assert extracted == '<b>Bold</b> <i>Italic</i> <blockquote>Quote</blockquote> <a href="https://ading.web.id">Link</a>'
+
+    # 2. Caption foto/dokumen dengan formatting Telegram
+    msg_cap = Message(
+        2,
+        now,
+        chat,
+        caption="Penting {hari}",
+        caption_entities=(MessageEntity("bold", 0, 7),),
+    )
+    assert _extract_formatted_text(msg_cap, is_caption=True) == "<b>Penting</b> {hari}"
+
+    # 3. Manual HTML tetap berfungsi (tidak di-double escape)
+    msg_manual_html = Message(3, now, chat, text="<b>Manual</b> <i>HTML</i>")
+    assert _extract_formatted_text(msg_manual_html) == "<b>Manual</b> <i>HTML</i>"
+
+    # 4. Command /schedule dengan formatting setelah pemisah '|'
+    msg_cmd = Message(
+        4,
+        now,
+        chat,
+        text="/schedule +5m | Halo Dunia",
+        entities=(
+            MessageEntity("bot_command", 0, 9),
+            MessageEntity("bold", 16, 4),
+            MessageEntity("italic", 21, 5),
+        ),
+    )
+    assert _extract_formatted_text(msg_cmd, after_separator="|") == "/schedule +5m | <b>Halo</b> <i>Dunia</i>"
+
+
+def test_jobs_list_shows_message_preview_and_number() -> None:
+    from bot import format_jobs_list_and_keyboard
+
+    fake_scheduler = SimpleNamespace(get_jobs=lambda: [])
+    jobs = [
+        ScheduleJob(
+            id="custom_20261123_1438",
+            name="Custom (Setiap 2 jam)",
+            trigger="interval",
+            hours=2,
+            chat_ids=[-100123],
+            message="<b>JANGAN LUPA</b> update laporan PSB hari ini",
+            division="provisioning",
+        ),
+        ScheduleJob(
+            id="custom_20261201_1626",
+            name="Custom (Setiap hari pukul 08:00 WITA)",
+            trigger="cron",
+            cron="0 8 * * *",
+            chat_ids=[-100123],
+            message="",
+            photo="FILE_ID_FOTO",
+            division="provisioning",
+        ),
+    ]
+    text, markup = format_jobs_list_and_keyboard(fake_scheduler, jobs, division="provisioning")
+    assert "1. ⚪ <b>Custom (Setiap 2 jam)</b>" in text
+    assert "💬 <i>JANGAN LUPA update laporan PSB hari ini</i>" in text
+    assert "2. ⚪ <b>Custom (Setiap hari pukul 08:00 WITA)</b>" in text
+    assert "💬 <i>🖼️ Foto</i>" in text
+
+    btn_texts = [btn.text for row in markup.inline_keyboard for btn in row]
+    assert any(t.startswith("⚙️ #1 JANGAN LUPA") for t in btn_texts)
+    assert any(t.startswith("⚙️ #2 🖼️ Foto") for t in btn_texts)
+
+

@@ -1666,6 +1666,23 @@ def duplicate_schedule_job(context: ContextTypes.DEFAULT_TYPE, source_job_id: st
     return cloned
 
 
+def _job_message_preview(job: ScheduleJob, max_len: int = 60) -> str:
+    """Ambil cuplikan singkat isi pesan/media sebuah jadwal sebagai penanda di daftar."""
+    plain = html.unescape(re.sub(r"<[^>]+>", "", job.message or ""))
+    plain = re.sub(r"\s+", " ", plain).strip()
+    prefix = "🖼️ " if job.photo else ("📎 " if job.document else "")
+    if not plain:
+        if job.photo:
+            return "🖼️ Foto"
+        if job.document:
+            return "📎 Dokumen"
+        return "(tanpa pesan)"
+    text = f"{prefix}{plain}"
+    if len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
+
+
 def format_jobs_list_and_keyboard(
     scheduler: AsyncIOScheduler,
     jobs: list[ScheduleJob] | None = None,
@@ -1707,7 +1724,7 @@ def format_jobs_list_and_keyboard(
     expired_count = 0
 
     if display_jobs:
-        for job in display_jobs:
+        for idx, job in enumerate(display_jobs, start=1):
             ap_job = scheduled_map.get(job.id)
             if not job.enabled:
                 status_icon = "⏸️"
@@ -1725,14 +1742,17 @@ def format_jobs_list_and_keyboard(
             if job.active_hours or job.active_days:
                 win_str = f"\n  🕒 Jam aktif: <code>{format_active_window(job.active_hours, job.active_days)}</code>"
             div_badge = f" [{DIVISION_LABELS[job.division]}]" if (not div_key and job.division in DIVISION_LABELS) else ""
+            msg_preview = _job_message_preview(job, max_len=65)
+            btn_preview = _job_message_preview(job, max_len=14)
 
             lines.append(
-                f"{status_icon} <b>{html.escape(job.name)}</b>{div_badge} (<code>{job.id}</code>)\n"
+                f"{idx}. {status_icon} <b>{html.escape(job.name)}</b>{div_badge} (<code>{job.id}</code>)\n"
+                f"  💬 <i>{html.escape(msg_preview)}</i>\n"
                 f"  ⏰ Berikutnya: <code>{next_run}</code>{win_str}"
             )
             buttons.append(
                 [
-                    InlineKeyboardButton(f"⚙️ Kelola {job.id}", callback_data=f"editpick:{job.id}"),
+                    InlineKeyboardButton(f"⚙️ #{idx} {btn_preview}", callback_data=f"editpick:{job.id}"),
                     InlineKeyboardButton("👤 Tes Diri", callback_data=f"job:testself:{job.id}"),
                     InlineKeyboardButton("🚀 Tes", callback_data=f"job:test:{job.id}"),
                     InlineKeyboardButton("🗑️ Hapus", callback_data=f"job:del:{job.id}"),
@@ -1895,6 +1915,53 @@ async def cmd_chatid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
 
+_TELEGRAM_FORMAT_ENTITY_TYPES = frozenset(
+    {
+        "bold",
+        "italic",
+        "underline",
+        "strikethrough",
+        "spoiler",
+        "code",
+        "pre",
+        "text_link",
+        "text_mention",
+        "blockquote",
+        "expandable_blockquote",
+        "custom_emoji",
+    }
+)
+
+
+def _extract_formatted_text(
+    message: Any,
+    *,
+    is_caption: bool = False,
+    after_separator: str | None = None,
+) -> str:
+    """Ambil teks/caption sambil mempertahankan formatting native Telegram sebagai HTML."""
+    raw_val = str(getattr(message, "caption" if is_caption else "text", None) or "")
+    entities = getattr(message, "caption_entities" if is_caption else "entities", None) or ()
+    fmt_entities = [e for e in entities if getattr(e, "type", None) in _TELEGRAM_FORMAT_ENTITY_TYPES]
+    if fmt_entities:
+        use_html = True
+        if after_separator is not None:
+            sep_idx = raw_val.find(after_separator)
+            if sep_idx == -1:
+                use_html = False
+            else:
+                sep_u16 = len(raw_val[:sep_idx].encode("utf-16-le")) // 2
+                if any(e.offset <= sep_u16 < e.offset + e.length for e in fmt_entities) or not any(
+                    e.offset > sep_u16 for e in fmt_entities
+                ):
+                    use_html = False
+        if use_html:
+            html_val = getattr(message, "caption_html" if is_caption else "text_html", None)
+            if html_val:
+                return str(html_val).strip()
+    return raw_val.strip()
+
+
 async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Shortcut cepat: /schedule <waktu bebas> | <pesan custom>."""
     if not update.message or not update.effective_chat:
@@ -1904,7 +1971,7 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await deny_access(update)
         return
 
-    raw_text = update.message.text or ""
+    raw_text = _extract_formatted_text(update.message, after_separator="|")
     parts = raw_text.split(None, 1)
     if len(parts) < 2 or "|" not in parts[1]:
         await update.message.reply_html(
@@ -1950,7 +2017,7 @@ async def cmd_setpesan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await deny_access(update)
         return
 
-    raw_text = update.message.text or ""
+    raw_text = _extract_formatted_text(update.message, after_separator="|")
     parts = raw_text.split(None, 1)
     if len(parts) < 2 or "|" not in parts[1]:
         await update.message.reply_html(
@@ -2397,12 +2464,12 @@ async def wiz_message_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     document_id: str | None = None
     if update.message.photo:
         photo_id = update.message.photo[-1].file_id
-        custom_msg = (update.message.caption or "").strip()
+        custom_msg = _extract_formatted_text(update.message, is_caption=True)
     elif update.message.document:
         document_id = update.message.document.file_id
-        custom_msg = (update.message.caption or "").strip()
+        custom_msg = _extract_formatted_text(update.message, is_caption=True)
     elif update.message.text:
-        custom_msg = update.message.text.strip()
+        custom_msg = _extract_formatted_text(update.message)
     else:
         return ASK_MESSAGE
 
@@ -2697,11 +2764,11 @@ async def edit_list_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     buttons = [
         [
             InlineKeyboardButton(
-                f"{'🟢' if j.enabled else '⚪'} {j.name} ({j.id})",
+                f"{'🟢' if j.enabled else '⏸️'} {idx}. {_job_message_preview(j, max_len=36)}",
                 callback_data=f"editpick:{j.id}",
             )
         ]
-        for j in jobs
+        for idx, j in enumerate(jobs, start=1)
     ]
     buttons.append([InlineKeyboardButton("❌ Batal", callback_data="wiz:cancel")])
 
@@ -3399,12 +3466,12 @@ async def edit_save_message(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     document_id: str | None = None
     if update.message.photo:
         photo_id = update.message.photo[-1].file_id
-        new_text = (update.message.caption or "").strip()
+        new_text = _extract_formatted_text(update.message, is_caption=True)
     elif update.message.document:
         document_id = update.message.document.file_id
-        new_text = (update.message.caption or "").strip()
+        new_text = _extract_formatted_text(update.message, is_caption=True)
     elif update.message.text:
-        new_text = update.message.text.strip()
+        new_text = _extract_formatted_text(update.message)
     else:
         return EDIT_NEW_MESSAGE
 
