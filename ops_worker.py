@@ -295,6 +295,10 @@ class OpsAssignWorker:
             headers=self._xsrf_headers(client, referer=f"{OPS_BASE_URL}/login"),
         )
         loc = str(r_login.headers.get("location") or "").lower()
+        if r_login.status_code >= 500:
+            raise RuntimeError(
+                f"Server login Lensa Ops / SSO sedang gangguan (HTTP {r_login.status_code}). Coba lagi beberapa saat."
+            )
         if r_login.status_code in (401, 422) or ("/login" in loc and "/otp" not in loc):
             raise RuntimeError(
                 f"Login Lensa Ops gagal untuk NIK {user} (logintype={login_type}). Periksa OPS_USER / OPS_PASS."
