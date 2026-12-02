@@ -27,6 +27,7 @@ import struct
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -280,7 +281,16 @@ class OpsAssignWorker:
             if r_otp_page.status_code in (301, 302, 303) and "/login" in str(r_otp_page.headers.get("location") or "").lower():
                 raise RuntimeError(f"Login Lensa Ops ditolak (kembali ke /login) untuk NIK {user}.")
 
-            otp_code = generate_totp_code(totp_secret) if totp_secret else ""
+            otp_code = ""
+            if totp_secret:
+                srv_ts: int | None = None
+                srv_date = r_otp_page.headers.get("date")
+                if srv_date:
+                    try:
+                        srv_ts = int(parsedate_to_datetime(srv_date).timestamp())
+                    except Exception:
+                        srv_ts = None
+                otp_code = generate_totp_code(totp_secret, for_time=srv_ts)
             if not otp_code:
                 loop = asyncio.get_running_loop()
                 self._otp_future = loop.create_future()
@@ -448,7 +458,7 @@ class OpsAssignWorker:
     ) -> bool:
         """Ping ringan ke /reassign-manual setiap 10 menit agar sesi Google Authenticator tetap aktif."""
         lock = self._get_lock()
-        if self.waiting_for_otp or lock.locked() or not self.state_file.exists():
+        if self.waiting_for_otp or lock.locked() or (not self.state_file.exists() and not os.getenv("OPS_TOTP_SECRET", "").strip()):
             return False
         was_active = self.session_active
         try:
@@ -460,6 +470,9 @@ class OpsAssignWorker:
                     self._disconnect_notified = False
                     self.last_keepalive_at = self._now_wita().strftime("%H:%M WITA")
                     logger.info("[OPS] Keep-alive OK (/reassign-manual -> 200)")
+                    return True
+                if os.getenv("OPS_TOTP_SECRET", "").strip():
+                    await self._perform_login_and_otp(client, None)
                     return True
                 self.session_active = False
         except Exception as exc:
