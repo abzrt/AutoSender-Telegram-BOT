@@ -102,6 +102,10 @@ class LensaOntWorker:
         self._user_token: str = ""
         self._chat_id: int | None = None
         self._locks: dict[int, asyncio.Lock] = {}
+        self._clients: dict[int, httpx.AsyncClient] = {}
+        self._last_measured_no: str = ""
+        self._last_measured_at: float = 0.0
+        self._last_measured_text: str = ""
 
     def _get_lock(self) -> asyncio.Lock:
         lid = id(asyncio.get_running_loop())
@@ -110,6 +114,29 @@ class LensaOntWorker:
             lock = asyncio.Lock()
             self._locks[lid] = lock
         return lock
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """Gunakan persistent httpx.AsyncClient (HTTP keep-alive) per event loop agar tidak ulang TLS handshake."""
+        lid = id(asyncio.get_running_loop())
+        client = self._clients.get(lid)
+        if client is None or client.is_closed:
+            client = httpx.AsyncClient(
+                timeout=25.0,
+                limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
+            )
+            self._clients[lid] = client
+        return client
+
+    async def warmup(self) -> bool:
+        """Pre-login & cache sesi Lensa-Chat saat startup agar permintaan pertama langsung cepat."""
+        try:
+            async with self._get_lock():
+                client = self._get_client()
+                await self._ensure_session(client)
+            return True
+        except Exception as exc:
+            logger.debug("[LENSA] Warmup skipped: %s", exc)
+            return False
 
     def _credentials(self) -> tuple[str, str, str, str]:
         user = os.getenv("LENSA_USER", "").strip()
@@ -206,7 +233,8 @@ class LensaOntWorker:
         text: str,
         *,
         timeout_seconds: float = 40.0,
-        poll_interval: float = 1.2,
+        initial_delay: float = 0.25,
+        poll_interval: float = 0.4,
     ) -> str:
         base = f"{LENSA_CHAT_BASE}/usr{user_token}"
         send_resp = await client.post(
@@ -221,9 +249,31 @@ class LensaOntWorker:
 
         sent_id = int((send_data.get("result") or {}).get("message_id") or 0)
         deadline = asyncio.get_running_loop().time() + timeout_seconds
+        first_poll = True
 
         while asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(poll_interval)
+            await asyncio.sleep(initial_delay if first_poll else poll_interval)
+            first_poll = False
+
+            # Poll ringan via /getChat (~5 KB vs /getMessages ~195 KB -> 36x lebih hemat & jauh lebih cepat)
+            chat_resp = await client.get(f"{base}/getChat")
+            if chat_resp.status_code == 200:
+                chat_data = chat_resp.json()
+                if chat_data.get("ok"):
+                    matched_chat = next(
+                        (x for x in (chat_data.get("result") or []) if int(x.get("chat_id") or 0) == chat_id),
+                        None,
+                    )
+                    last_m = (matched_chat or {}).get("message") or {}
+                    last_id = int(last_m.get("id") or 0)
+                    last_sender = str(last_m.get("sender_chat_id") or "")
+                    last_txt = str(last_m.get("text") or "").strip()
+                    if last_id > sent_id and last_sender != str(nik) and last_txt:
+                        return last_txt
+                    if matched_chat is not None:
+                        continue
+
+            # Fallback ke /getMessages hanya jika /getChat tidak mengembalikan chat terkait
             msg_resp = await client.get(f"{base}/getMessages", params={"chat_id": chat_id})
             if msg_resp.status_code != 200:
                 continue
@@ -231,7 +281,6 @@ class LensaOntWorker:
             if not msg_data.get("ok"):
                 continue
             messages = msg_data.get("result") or []
-            # Pesan terbaru ada di depan; cari balasan dari bot dengan id > sent_id
             bot_replies = [
                 m
                 for m in messages
@@ -240,7 +289,6 @@ class LensaOntWorker:
                 and str(m.get("text") or "").strip()
             ]
             if bot_replies:
-                # Ambil balasan paling baru untuk perintah ini
                 bot_replies.sort(key=lambda m: int(m.get("id") or 0))
                 return str(bot_replies[-1].get("text") or "").strip()
 
@@ -248,80 +296,130 @@ class LensaOntWorker:
             f"IboosterDiagnosticBot tidak membalas perintah '{text}' dalam {int(timeout_seconds)} detik."
         )
 
-    async def _run_ibooster_sequence(self, no_internet: str, *, do_reboot: bool) -> dict[str, Any]:
+    async def _run_ibooster_sequence(
+        self,
+        no_internet: str,
+        *,
+        do_reboot: bool,
+        allow_fast_reboot: bool = False,
+    ) -> dict[str, Any]:
         clean_no = normalize_internet_number(no_internet)
         async with self._get_lock():
-            async with httpx.AsyncClient(timeout=25.0) as client:
-                for attempt in range(2):
-                    try:
-                        user_token, chat_id, nik = await self._ensure_session(client, force_refresh=(attempt > 0))
-                        # Langkah 1: kirim /ukur
-                        await self._send_and_wait_reply(
-                            client,
-                            user_token,
-                            chat_id,
-                            nik,
-                            "/ukur",
-                            timeout_seconds=20.0,
-                            poll_interval=1.0,
-                        )
-                        # Langkah 2: kirim nomor internet
-                        ukur_reply = await self._send_and_wait_reply(
-                            client,
-                            user_token,
-                            chat_id,
-                            nik,
-                            clean_no,
-                            timeout_seconds=45.0,
-                            poll_interval=1.5,
-                        )
-                        found = is_ibooster_device_found(ukur_reply)
-                        if not do_reboot:
-                            return {
-                                "ok": found,
-                                "no_internet": clean_no,
-                                "ukur_text": ukur_reply,
-                                "reboot_text": "",
-                                "found": found,
-                            }
-                        if not found:
-                            return {
-                                "ok": False,
-                                "no_internet": clean_no,
-                                "ukur_text": ukur_reply,
-                                "reboot_text": "Dibatalkan: perangkat tidak ditemukan di I-Booster.",
-                                "found": False,
-                            }
-                        # Langkah 3: kirim /reboot
-                        reboot_reply = await self._send_and_wait_reply(
+            client = self._get_client()
+            for attempt in range(2):
+                try:
+                    user_token, chat_id, nik = await self._ensure_session(client, force_refresh=(attempt > 0))
+                    now_mono = asyncio.get_running_loop().time()
+
+                    # Fast-path: jika baru saja /ukur ONT yang sama (<90 detik), langsung kirim /reboot tanpa ukur ulang!
+                    if (
+                        do_reboot
+                        and allow_fast_reboot
+                        and self._last_measured_no == clean_no
+                        and self._last_measured_text
+                        and (now_mono - self._last_measured_at) < 90.0
+                    ):
+                        fast_reply = await self._send_and_wait_reply(
                             client,
                             user_token,
                             chat_id,
                             nik,
                             "/reboot",
                             timeout_seconds=35.0,
-                            poll_interval=1.2,
+                            initial_delay=0.3,
+                            poll_interval=0.45,
                         )
+                        if "/ukur" not in fast_reply.lower():
+                            self._last_measured_no = ""
+                            return {
+                                "ok": is_reboot_success(fast_reply),
+                                "no_internet": clean_no,
+                                "ukur_text": self._last_measured_text,
+                                "reboot_text": fast_reply,
+                                "found": True,
+                            }
+
+                    # Langkah 1: kirim /ukur
+                    await self._send_and_wait_reply(
+                        client,
+                        user_token,
+                        chat_id,
+                        nik,
+                        "/ukur",
+                        timeout_seconds=20.0,
+                        initial_delay=0.2,
+                        poll_interval=0.35,
+                    )
+                    # Langkah 2: kirim nomor internet
+                    ukur_reply = await self._send_and_wait_reply(
+                        client,
+                        user_token,
+                        chat_id,
+                        nik,
+                        clean_no,
+                        timeout_seconds=45.0,
+                        initial_delay=0.4,
+                        poll_interval=0.5,
+                    )
+                    found = is_ibooster_device_found(ukur_reply)
+                    if found:
+                        self._last_measured_no = clean_no
+                        self._last_measured_at = asyncio.get_running_loop().time()
+                        self._last_measured_text = ukur_reply
+                    else:
+                        self._last_measured_no = ""
+                    if not do_reboot:
                         return {
-                            "ok": is_reboot_success(reboot_reply),
+                            "ok": found,
                             "no_internet": clean_no,
                             "ukur_text": ukur_reply,
-                            "reboot_text": reboot_reply,
-                            "found": True,
+                            "reboot_text": "",
+                            "found": found,
                         }
-                    except (httpx.HTTPError, RuntimeError) as exc:
-                        if attempt == 0 and self._user_token:
-                            logger.warning("[LENSA] Percobaan pertama gagal (%s), refresh sesi...", exc)
-                            self._user_token = ""
-                            self._chat_id = None
-                            continue
-                        raise
+                    if not found:
+                        return {
+                            "ok": False,
+                            "no_internet": clean_no,
+                            "ukur_text": ukur_reply,
+                            "reboot_text": "Dibatalkan: perangkat tidak ditemukan di I-Booster.",
+                            "found": False,
+                        }
+                    # Langkah 3: kirim /reboot
+                    reboot_reply = await self._send_and_wait_reply(
+                        client,
+                        user_token,
+                        chat_id,
+                        nik,
+                        "/reboot",
+                        timeout_seconds=35.0,
+                        initial_delay=0.3,
+                        poll_interval=0.45,
+                    )
+                    self._last_measured_no = ""
+                    return {
+                        "ok": is_reboot_success(reboot_reply),
+                        "no_internet": clean_no,
+                        "ukur_text": ukur_reply,
+                        "reboot_text": reboot_reply,
+                        "found": True,
+                    }
+                except (httpx.HTTPError, RuntimeError) as exc:
+                    if attempt == 0 and self._user_token:
+                        logger.warning("[LENSA] Percobaan pertama gagal (%s), refresh sesi...", exc)
+                        self._user_token = ""
+                        self._chat_id = None
+                        continue
+                    raise
         raise RuntimeError("Gagal menghubungi Lensa-Chat.")
 
     async def ukur_ont(self, no_internet: str) -> dict[str, Any]:
         """Ukur ONT lewat IboosterDiagnosticBot (/ukur -> <no_internet>)."""
         return await self._run_ibooster_sequence(no_internet, do_reboot=False)
 
-    async def reboot_ont(self, no_internet: str) -> dict[str, Any]:
-        """Restart ONT lewat IboosterDiagnosticBot (/ukur -> <no_internet> -> /reboot)."""
-        return await self._run_ibooster_sequence(no_internet, do_reboot=True)
+    async def reboot_ont(self, no_internet: str, *, allow_fast_reboot: bool = False) -> dict[str, Any]:
+        """Restart ONT lewat IboosterDiagnosticBot (/ukur -> <no_internet> -> /reboot, atau langsung /reboot jika baru saja diukur)."""
+        return await self._run_ibooster_sequence(
+            no_internet,
+            do_reboot=True,
+            allow_fast_reboot=allow_fast_reboot,
+        )

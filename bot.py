@@ -4311,10 +4311,10 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if chat and no_inet:
             status_msg = await context.bot.send_message(
                 chat_id=chat.id,
-                text=f"⏳ <b>Mengukur &amp; me-restart ONT</b> <code>{html.escape(no_inet)}</code> via I-Booster...",
+                text=f"⏳ <b>Me-restart ONT</b> <code>{html.escape(no_inet)}</code> via I-Booster...",
                 parse_mode="HTML",
             )
-            _spawn_ont_task(context, chat.id, status_msg, no_inet, do_reboot=True)
+            _spawn_ont_task(context, chat.id, status_msg, no_inet, do_reboot=True, allow_fast_reboot=True)
         return
 
     if data == "prov:psblist":
@@ -6216,13 +6216,18 @@ def _spawn_ont_task(
     no_internet: str,
     *,
     do_reboot: bool,
+    allow_fast_reboot: bool = False,
 ) -> None:
     """Jalankan Ukur / Restart ONT (IboosterDiagnosticBot) di background agar bot tetap responsif."""
     worker: LensaOntWorker = context.bot_data.setdefault("lensa_worker", LensaOntWorker())
 
     async def _run_ont() -> None:
         try:
-            result = await (worker.reboot_ont(no_internet) if do_reboot else worker.ukur_ont(no_internet))
+            result = await (
+                worker.reboot_ont(no_internet, allow_fast_reboot=allow_fast_reboot)
+                if do_reboot
+                else worker.ukur_ont(no_internet)
+            )
             report_html = format_ont_report_html(result, include_reboot=do_reboot)
             rows: list[list[InlineKeyboardButton]] = []
             if not do_reboot and result.get("found"):
@@ -6385,6 +6390,7 @@ async def post_init(application: Application) -> None:
     config: BotConfig = application.bot_data["config"]
     application.bot_data["wfm_worker"] = WfmFlowWorker(config.schedules_file.parent)
     application.bot_data["lensa_worker"] = LensaOntWorker()
+    t_lensa = asyncio.create_task(application.bot_data["lensa_worker"].warmup())
 
     async def _on_wfm_disconnect(msg_html: str) -> None:
         for adm in (config.admin_ids or {217411824}):
@@ -6434,7 +6440,7 @@ async def post_init(application: Application) -> None:
             await asyncio.sleep(300)
 
     t_assur = asyncio.create_task(_assur_auto_sync_loop())
-    application.bot_data["bg_tasks"] = [t_wfm, t_psb, t_assur]
+    application.bot_data["bg_tasks"] = [t_wfm, t_psb, t_assur, t_lensa]
     start_ading_http_bridge(application, asyncio.get_running_loop())
     ensure_schedules_file(config.schedules_file)
     jobs = load_schedules(config.schedules_file)
