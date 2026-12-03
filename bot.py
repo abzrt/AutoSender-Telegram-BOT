@@ -7030,7 +7030,6 @@ async def post_init(application: Application) -> None:
             BotCommand("menu", "Buka menu utama interaktif"),
             BotCommand("wo", "Ambil SS HD Workorder (WONUM / No AO / No SC)"),
             BotCommand("assign", "Assign WO Provisioning / INC Assurance (Lensa Ops)"),
-            BotCommand("otpops", "Input 6 digit OTP Google Authenticator Lensa Ops"),
             BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
             BotCommand("ukuront", "Ukur ONT via I-Booster (Lensa)"),
             BotCommand("listpsb", "Lihat List PSB Harian Provisioning"),
