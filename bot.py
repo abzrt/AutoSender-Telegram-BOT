@@ -5433,13 +5433,19 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
                             logger.error("Fallback send gagal: %s", exc)
 
                     deleted_prev = 0
-                    wo_key = extract_wo_key(wonum, final_caption)
+                    wo_keys = extract_wo_keys(
+                        wonum,
+                        final_caption,
+                        card if is_standalone_wfm else None,
+                    )
+                    wo_key = wo_keys[0] if wo_keys else ""
                     if sent_records and wo_key:
                         deleted_prev = await replace_previous_wo_messages(
                             application.bot,
                             application.bot_data["config"].schedules_file.parent,
                             wo_key,
                             sent_records,
+                            extra_keys=wo_keys[1:],
                         )
                     if sent_to and not used_fallback:
                         tech_lbl = resolve_psb_tech_label(matched_titles, leader_name, nama_tim, sent_to)
@@ -5492,6 +5498,31 @@ def extract_wo_key(wonum: str, caption: str = "") -> str:
         return m.group(0)
     ao_m = re.search(r"(?<![A-Z0-9])(AO[A-Z0-9]{6,})", combined)
     return ao_m.group(1) if ao_m else clean
+
+
+def extract_wo_keys(
+    wonum: str,
+    caption: str = "",
+    card_info: dict[str, Any] | None = None,
+) -> list[str]:
+    """Kumpulkan semua kunci unik order (WO, AO, SC) agar anti-spam selalu cocok meski format kirim berbeda."""
+    parts = [wonum or "", caption or ""]
+    if isinstance(card_info, dict):
+        parts.extend([str(card_info.get("wo") or ""), str(card_info.get("sc") or "")])
+    combined = " ".join(parts).upper()
+    keys: list[str] = []
+    primary = extract_wo_key(wonum, caption)
+    if primary:
+        keys.append(primary)
+    for pat in (r"\bWO\d{5,}\b", r"(?<![A-Z0-9])(AO[A-Z0-9]{6,})"):
+        for m in re.findall(pat, combined):
+            k = m.strip().upper()
+            if k and k not in keys:
+                keys.append(k)
+    clean_raw = (wonum or "").strip().upper()
+    if clean_raw and clean_raw not in keys:
+        keys.append(clean_raw)
+    return keys
 
 
 def format_dispatch_caption_and_markup(plain_caption: str) -> tuple[str, InlineKeyboardMarkup | None]:
@@ -5585,10 +5616,13 @@ async def replace_previous_wo_messages(
     state_dir: Path,
     wo_key: str,
     new_sent: list[dict[str, Any]],
+    *,
+    extra_keys: list[str] | None = None,
 ) -> int:
     """Hapus otomatis kiriman Telegram sebelumnya untuk kunci yang sama (pribadi/grup/channel/@username), lalu simpan message_id terbaru."""
     if not wo_key or not new_sent:
         return 0
+    all_keys = list(dict.fromkeys([k for k in [wo_key, *(extra_keys or [])] if k]))
     store_path = state_dir / "wo_dispatch_messages.json"
     async with _get_loop_lock(_WO_STORE_LOCKS):
         data: dict[str, list[dict[str, Any]]] = {}
@@ -5610,21 +5644,31 @@ async def replace_previous_wo_messages(
             return 0
 
         new_pairs = {(str(r["chat_id"]), int(r["message_id"])) for r in normalized_new}
-        prev_list = data.pop(wo_key, [])
-        deleted = 0
-        if isinstance(prev_list, list):
-            for item in prev_list:
-                try:
-                    cid = _normalize_chat_id(item["chat_id"])
-                    mid = int(item["message_id"])
-                except Exception:
-                    continue
-                if (str(cid), mid) in new_pairs:
-                    continue
-                if await _safe_delete_message(bot, cid, mid):
-                    deleted += 1
+        prev_items: list[dict[str, Any]] = []
+        for k in all_keys:
+            raw_prev = data.pop(k, [])
+            if isinstance(raw_prev, list):
+                prev_items.extend(raw_prev)
 
-        data[wo_key] = normalized_new
+        deleted = 0
+        seen_prev: set[tuple[str, int]] = set()
+        for item in prev_items:
+            try:
+                cid = _normalize_chat_id(item["chat_id"])
+                mid = int(item["message_id"])
+            except Exception:
+                continue
+            pair = (str(cid), mid)
+            if pair in new_pairs or pair in seen_prev:
+                continue
+            seen_prev.add(pair)
+            if await _safe_delete_message(bot, cid, mid):
+                deleted += 1
+
+        for k in all_keys:
+            data[k] = normalized_new
+        if seen_prev or deleted:
+            logger.info("[ANTI-SPAM] keys=%s prev=%d deleted=%d", all_keys, len(seen_prev), deleted)
         # Batasi maksimal 500 entri terakhir agar file tetap ringan
         if len(data) > 500:
             keys_to_drop = list(data.keys())[:-500]
@@ -6241,7 +6285,8 @@ async def cmd_wo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
             card = await worker.capture_workorder(wonum, _notify_otp)
             caption = build_flow_summary_caption(str(card.get("wo") or wonum), card)
-            resolved_wo = extract_wo_key(str(card.get("wo") or wonum), caption)
+            wo_keys = extract_wo_keys(wonum, caption, card)
+            resolved_wo = wo_keys[0] if wo_keys else extract_wo_key(str(card.get("wo") or wonum), caption)
             html_caption, reply_markup = format_dispatch_caption_and_markup(caption)
             bio = io.BytesIO(card["png_bytes"])
             bio.name = f"{resolved_wo}.png"
@@ -6271,6 +6316,7 @@ async def cmd_wo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                         config.schedules_file.parent,
                         resolved_wo,
                         sent_records,
+                        extra_keys=wo_keys[1:],
                     )
                     tech_lbl = resolve_psb_tech_label(sent_titles, tech_query, tech_query, [c for c, _ in matched])
                     cust_nm = extract_customer_name_from_caption(caption)
@@ -6299,6 +6345,7 @@ async def cmd_wo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 config.schedules_file.parent,
                 resolved_wo,
                 [{"chat_id": chat_id, "message_id": sent_msg.message_id}],
+                extra_keys=wo_keys[1:],
             )
             await status_msg.delete()
         except Exception as exc:
