@@ -898,8 +898,8 @@ def test_lensa_ont_helpers_and_provisioning_buttons() -> None:
     assert "Action Reboot : Berhasil" in html_out
 
     prov_cbs = [btn.callback_data for row in build_provisioning_menu_keyboard().inline_keyboard for btn in row]
-    assert "prov:ont:restart" in prov_cbs
     assert "prov:ont:ukur" in prov_cbs
+    assert "prov:ont:restart" not in prov_cbs
 
 
 @pytest.mark.anyio

@@ -249,10 +249,7 @@ def build_provisioning_menu_keyboard() -> InlineKeyboardMarkup:
         [
             [InlineKeyboardButton("📱 ADING Mobile & Web (Auto-Dispatch)", callback_data="menu:ading")],
             [InlineKeyboardButton("👷 Assign WO (Lensa Ops)", callback_data="ops:assign:prov")],
-            [
-                InlineKeyboardButton("🔄 Restart ONT", callback_data="prov:ont:restart"),
-                InlineKeyboardButton("📶 Ukur ONT", callback_data="prov:ont:ukur"),
-            ],
+            [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
             [InlineKeyboardButton("📋 List PSB Hari Ini", callback_data="prov:psblist")],
             [
                 InlineKeyboardButton("🖥️ Status WFM & Channel", callback_data="prov:wfmstatus"),
@@ -6341,10 +6338,7 @@ def _spawn_ont_task(
                     [InlineKeyboardButton("🔄 Reboot ONT Ini", callback_data=f"prov:ont:doreboot:{result['no_internet']}")]
                 )
             rows.append(
-                [
-                    InlineKeyboardButton("🔄 Restart ONT Lain", callback_data="prov:ont:restart"),
-                    InlineKeyboardButton("📶 Ukur ONT Lain", callback_data="prov:ont:ukur"),
-                ]
+                [InlineKeyboardButton("📶 Ukur / Restart ONT Lain", callback_data="prov:ont:ukur")]
             )
             rows.append(
                 [
