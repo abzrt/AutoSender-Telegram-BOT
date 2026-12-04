@@ -89,7 +89,7 @@ def test_parse_merge_and_export_provi_rekap_xlsx() -> None:
 
     xlsx_bytes = build_provi_rekap_xlsx(merged, period_title="November 2026")
     wb = load_workbook(io.BytesIO(xlsx_bytes))
-    assert wb.sheetnames == ["PSB PROVI", "REKAP PSB"]
+    assert wb.sheetnames == ["PSB PROVI", "REKAP PSB", "REKAP HARIAN"]
 
     ws = wb["PSB PROVI"]
     headers = [ws.cell(row=2, column=i).value for i in range(1, len(PSB_PROVI_HEADERS) + 1)]

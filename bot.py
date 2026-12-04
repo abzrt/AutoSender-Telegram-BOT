@@ -7105,10 +7105,10 @@ def _spawn_provi_rekap_task(
             )
             caption = (
                 f"📊 <b>Rekap Provisioning — {html.escape(str(stats.get('period') or ''))}</b>\n"
-                f"• Total Order: <b>{stats.get('total', 0)}</b>\n"
-                f"• PT SATU (<code>{html.escape(str(stats.get('pt1_title') or '-'))}</code>): {stats.get('pt1_count', 0)} pesan\n"
-                f"• SONIC (<code>{html.escape(str(stats.get('sonic_title') or '-'))}</code>): {stats.get('sonic_count', 0)} pesan\n\n"
-                "<i>File siap di-import ke tab PSB PROVI Google Sheets.</i>"
+                f"• Total Order: <b>{stats.get('total', 0)}</b> ({stats.get('active_days', 0)} hari aktif)\n"
+                f"• PT 1 (<code>{html.escape(str(stats.get('pt1_title') or '-'))}</code>): {stats.get('pt1_count', 0)} order (dari {stats.get('scanned_pt1', 0)} pesan)\n"
+                f"• SONIC (<code>{html.escape(str(stats.get('sonic_title') or '-'))}</code>): {stats.get('sonic_count', 0)} valins (dari {stats.get('scanned_sonic', 0)} pesan)\n\n"
+                "<i>Cek tab PSB PROVI, REKAP PSB, &amp; REKAP HARIAN di file Excel.</i>"
             )
             await context.bot.send_document(
                 chat_id=chat_id,

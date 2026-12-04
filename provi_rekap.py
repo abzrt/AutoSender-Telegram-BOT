@@ -86,7 +86,12 @@ def parse_pt_satu_message(text: str, msg_dt: datetime | None = None) -> dict[str
     raw = str(text or "")
     if not raw.strip():
         return None
-    if "TASK ASSIGNED" not in raw.upper() and "AO/SC" not in raw.upper() and not re.search(r"\bWO\d{5,}\b", raw, re.I):
+    if (
+        "TASK ASSIGNED" not in raw.upper()
+        and "AO/SC" not in raw.upper()
+        and not re.search(r"\bWO\d{5,}\b", raw, re.I)
+        and not re.search(r"\b(?:AO[A-Za-z0-9]{6,}|SC\d{6,}|MO\d{6,})\b", raw)
+    ):
         return None
 
     def _field(pattern: str) -> str:
@@ -120,12 +125,12 @@ def parse_pt_satu_message(text: str, msg_dt: datetime | None = None) -> dict[str
         nama_teknisi = tm.group(1).strip()
         nik = tm.group(2).strip()
 
-    nama_cust = _field(r"Nama\s+Pelanggan\s*:\s*([^\r\n]+)")
-    no_inet = _clean_dash(_field(r"Id\s+Pelanggan\s*:\s*([^\r\n]+)"))
+    nama_cust = _field(r"Nama\s+(?:Pelanggan|Costumer|Customer)\s*:\s*([^\r\n]+)")
+    no_inet = _clean_dash(_field(r"(?:Id\s+Pelanggan|No\.?\s*Internet|Internet)\s*:\s*([^\r\n]+)"))
     odp = _clean_dash(_field(r"ODP\s*:\s*([^\r\n]+)")).upper()
-    paket = _clean_dash(_field(r"Package\s*:\s*([^\r\n]+)"))
-    alamat = _clean_dash(_field(r"Alamat\s*:\s*([^\r\n]+)"))
-    cp = _clean_dash(_field(r"No\s*HP\s*:\s*([^\r\n]+)"))
+    paket = _clean_dash(_field(r"(?:Package|Paket)\s*:\s*([^\r\n]+)"))
+    alamat = _clean_dash(_field(r"Alamat(?:\s+Instalasi)?\s*:\s*([^\r\n]+)"))
+    cp = _clean_dash(_field(r"(?:No\.?\s*HP|CP(?:\s+Pelanggan)?|Contact)\s*:\s*([^\r\n]+)"))
     booking_date = _clean_dash(_field(r"Booking\s+Date\s*:\s*([^\r\n]+)"))
     status_booking = _clean_dash(_field(r"Status\s+Booking\s*:\s*([^\r\n]+)"))
 
@@ -307,7 +312,13 @@ def merge_pt1_and_sonic(
     return merged
 
 
-def build_provi_rekap_xlsx(rows: list[dict[str, Any]], period_title: str = "") -> bytes:
+def build_provi_rekap_xlsx(
+    rows: list[dict[str, Any]],
+    period_title: str = "",
+    *,
+    start_dt: datetime | None = None,
+    end_dt: datetime | None = None,
+) -> bytes:
     """Bangun file Excel (.xlsx) berisi tab PSB PROVI (17 kolom) & REKAP PSB."""
     wb = Workbook()
     ws = wb.active
@@ -388,6 +399,42 @@ def build_provi_rekap_xlsx(rows: list[dict[str, Any]], period_title: str = "") -
     for col in ws_recap.columns:
         max_len = max((len(str(c.value or "")) for c in col), default=10)
         ws_recap.column_dimensions[col[0].column_letter].width = min(max(max_len + 3, 14), 32)
+
+    # Tab 3: REKAP HARIAN (per tanggal untuk audit kelengkapan per hari)
+    ws_daily = wb.create_sheet("REKAP HARIAN")
+    daily_hdrs = ["Tanggal", "Jumlah Order", "Valins Terisi", "Keterangan"]
+    ws_daily.append(daily_hdrs)
+    for col_idx in range(1, len(daily_hdrs) + 1):
+        cell = ws_daily.cell(row=1, column=col_idx)
+        cell.font = hdr_font
+        cell.fill = hdr_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    by_day: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        t = str(r.get("tanggal") or "").strip()
+        if t:
+            by_day.setdefault(t, []).append(r)
+
+    day_keys: list[str] = []
+    if start_dt and end_dt:
+        cur_d = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        last_d = (end_dt - timedelta(seconds=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        while cur_d <= last_d:
+            day_keys.append(cur_d.strftime("%d/%m/%Y"))
+            cur_d += timedelta(days=1)
+    for k in sorted(by_day):
+        if k not in day_keys:
+            day_keys.append(k)
+
+    for dk in day_keys:
+        items = by_day.get(dk, [])
+        valins_cnt = sum(1 for it in items if it.get("onu_sn") or it.get("qr_odp"))
+        note = "Ada order" if items else "Tidak ada order di grup"
+        ws_daily.append([dk, len(items), valins_cnt, note])
+    for col in ws_daily.columns:
+        max_len = max((len(str(c.value or "")) for c in col), default=10)
+        ws_daily.column_dimensions[col[0].column_letter].width = min(max(max_len + 3, 14), 32)
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -488,24 +535,31 @@ async def fetch_and_build_provi_rekap(
         if pt1_id is None and sonic_id is None:
             raise RuntimeError("Grup TEAM PT 1 NUNUKAN maupun SONIC PT.1 NUNUKAN tidak ditemukan di daftar grup Telethon.")
 
+        scanned_counts = {"pt1": 0, "sonic": 0}
+
         async def _collect(chat_id: int | None, is_pt1: bool) -> str:
             if chat_id is None:
                 return "-"
             ent = await client.get_entity(chat_id)
             title = str(getattr(ent, "title", "") or chat_id)
-            is_monthly = range_mode in ("month", "prev_month") or bool(re.fullmatch(r"\d{4}-\d{2}", str(range_mode or "").strip()))
-            msg_limit = 2500 if is_monthly else (300 if range_mode == "7d" else 150)
-            async for msg in client.iter_messages(chat_id, limit=msg_limit):
+            # Mulai tepat dari end_dt (offset_date) agar tidak terpotong pesan bulan baru,
+            # dan scan menyeluruh sampai start_dt tanpa terpotong limit kecil.
+            fetch_end = end_dt if is_pt1 else (end_dt + timedelta(days=2))
+            key_scan = "pt1" if is_pt1 else "sonic"
+            async for msg in client.iter_messages(chat_id, offset_date=fetch_end, limit=25000):
                 mdt = getattr(msg, "date", None)
-                txt = getattr(msg, "message", "") or ""
-                if not mdt or not txt:
+                if not mdt:
                     continue
                 if mdt.tzinfo is None:
                     mdt = mdt.replace(tzinfo=dt_timezone.utc)
                 local_dt = mdt.astimezone(tz)
                 if local_dt < start_dt:
                     break
-                if local_dt >= end_dt:
+                if local_dt >= fetch_end:
+                    continue
+                scanned_counts[key_scan] += 1
+                txt = getattr(msg, "message", "") or getattr(msg, "raw_text", "") or ""
+                if not txt.strip():
                     continue
                 if is_pt1:
                     parsed = parse_pt_satu_message(txt, local_dt)
@@ -527,12 +581,16 @@ async def fetch_and_build_provi_rekap(
 
     nik_lookup = _load_nik_lookup(state_dir)
     merged = merge_pt1_and_sonic(pt1_rows, sonic_rows, nik_lookup=nik_lookup)
-    xlsx_bytes = build_provi_rekap_xlsx(merged, period_title=period_lbl)
+    xlsx_bytes = build_provi_rekap_xlsx(merged, period_title=period_lbl, start_dt=start_dt, end_dt=end_dt)
     filename = f"REKAP_PSB_PROVI_{fn_tag}.xlsx"
+    active_days = sorted({str(r.get("tanggal") or "") for r in merged if r.get("tanggal")})
     stats = {
         "total": len(merged),
         "pt1_count": len(pt1_rows),
         "sonic_count": len(sonic_rows),
+        "scanned_pt1": scanned_counts["pt1"],
+        "scanned_sonic": scanned_counts["sonic"],
+        "active_days": len(active_days),
         "pt1_title": pt1_title,
         "sonic_title": sonic_title,
         "period": period_lbl,
