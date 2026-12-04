@@ -6373,6 +6373,18 @@ CHECKLIST_OPTIONS: tuple[tuple[str, str], ...] = (
     ("scc", "SCC"),
 )
 
+CHECKLIST_PROVISIONING_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("done_progress", "Done Progress"),
+    ("ading", "Ading"),
+    ("valins", "Valins"),
+)
+
+
+def get_checklist_options(division: str) -> tuple[tuple[str, str], ...]:
+    if _normalize_checklist_division(division) == "provisioning":
+        return CHECKLIST_PROVISIONING_OPTIONS
+    return CHECKLIST_OPTIONS
+
 
 def _normalize_checklist_division(division: str) -> str:
     d = (division or "").strip().lower()
@@ -6515,11 +6527,12 @@ def toggle_checklist_option(
     if not (0 <= idx < len(items)):
         return None
     item = items[idx]
+    opts = get_checklist_options(div)
     if field == "all":
-        all_done = all(bool(item.get(k)) for k, _ in CHECKLIST_OPTIONS)
-        for k, _ in CHECKLIST_OPTIONS:
+        all_done = all(bool(item.get(k)) for k, _ in opts)
+        for k, _ in opts:
             item[k] = not all_done
-    elif field in {k for k, _ in CHECKLIST_OPTIONS}:
+    elif field in {k for k, _ in opts}:
         item[field] = not bool(item.get(field))
     _save_checklist_store(state_dir, store)
     return item
@@ -6560,6 +6573,7 @@ def render_checklist_list_view(
                 grp = str(it.get("area") or it.get("tech") or "MAINTENANCE").strip()
             grouped.setdefault(grp, []).append((idx, it))
 
+        opts = get_checklist_options(div)
         for grp_name, grp_items in grouped.items():
             lines.append(f"<b>═══ {html.escape(grp_name)} ({len(grp_items)}) ═══</b>")
             for idx, it in grp_items:
@@ -6569,11 +6583,11 @@ def render_checklist_list_view(
                 dp_ok = bool(it.get("done_progress"))
                 off_icon = "❌" if dp_ok else "⬜"
                 flags = " | ".join(
-                    f"{'✅' if it.get(k) else off_icon} {lbl}" for k, lbl in CHECKLIST_OPTIONS
+                    f"{'✅' if it.get(k) else off_icon} {lbl}" for k, lbl in opts
                 )
                 prefix = "✅ " if dp_ok else ""
                 lines.append(f"  {prefix}<b>{idx + 1}. {html.escape(oid)}</b>{html.escape(extra)}\n     {flags}")
-                all_done = all(bool(it.get(k)) for k, _ in CHECKLIST_OPTIONS)
+                all_done = all(bool(it.get(k)) for k, _ in opts)
                 buttons.append(
                     [
                         InlineKeyboardButton(
@@ -6585,17 +6599,10 @@ def render_checklist_list_view(
                 buttons.append(
                     [
                         InlineKeyboardButton(
-                            f"{'✅' if it.get('done_progress') else '⬜'} Done Progress",
-                            callback_data=f"chk:ltog:{div}:{page}:{idx}:done_progress",
-                        ),
-                        InlineKeyboardButton(
-                            f"{'✅' if it.get('tech_closed') else off_icon} Tech Closed",
-                            callback_data=f"chk:ltog:{div}:{page}:{idx}:tech_closed",
-                        ),
-                        InlineKeyboardButton(
-                            f"{'✅' if it.get('scc') else off_icon} SCC",
-                            callback_data=f"chk:ltog:{div}:{page}:{idx}:scc",
-                        ),
+                            f"{'✅' if it.get(k) else ('⬜' if k == 'done_progress' else off_icon)} {lbl}",
+                            callback_data=f"chk:ltog:{div}:{page}:{idx}:{k}",
+                        )
+                        for k, lbl in opts
                     ]
                 )
         lines.append("\n<i>Klik langsung tombol ceklist di bawah (tanpa buka menu baru):</i>")
@@ -6642,8 +6649,9 @@ def render_checklist_detail_view(
     cust = str(it.get("customer") or "-")
     tech = str(it.get("tech") or "-")
     area = str(it.get("area") or "-")
+    opts = get_checklist_options(div)
     off_icon = "❌" if it.get("done_progress") else "⬜"
-    status_lines = [f"• {'✅' if it.get(k) else off_icon} <b>{lbl}</b>" for k, lbl in CHECKLIST_OPTIONS]
+    status_lines = [f"• {'✅' if it.get(k) else off_icon} <b>{lbl}</b>" for k, lbl in opts]
     detail_rows = [
         f"• <b>No Order / WO:</b> <code>{html.escape(oid)}</code>",
         f"• <b>Pelanggan / Inet:</b> <code>{html.escape(cust)}</code>",
@@ -6658,22 +6666,22 @@ def render_checklist_detail_view(
         + "\n".join(status_lines)
         + "\n\n<i>Klik tombol di bawah untuk centang / hapus centang:</i>"
     )
-    all_done = all(bool(it.get(k)) for k, _ in CHECKLIST_OPTIONS)
+    all_done = all(bool(it.get(k)) for k, _ in opts)
     buttons = [
         [
             InlineKeyboardButton(
-                f"{'✅' if it.get('done_progress') else '⬜'} Done Progress",
-                callback_data=f"chk:tog:{div}:{idx}:done_progress",
+                f"{'✅' if it.get(opts[0][0]) else '⬜'} {opts[0][1]}",
+                callback_data=f"chk:tog:{div}:{idx}:{opts[0][0]}",
             ),
             InlineKeyboardButton(
-                f"{'✅' if it.get('tech_closed') else off_icon} Tech Closed",
-                callback_data=f"chk:tog:{div}:{idx}:tech_closed",
+                f"{'✅' if it.get(opts[1][0]) else off_icon} {opts[1][1]}",
+                callback_data=f"chk:tog:{div}:{idx}:{opts[1][0]}",
             ),
         ],
         [
             InlineKeyboardButton(
-                f"{'✅' if it.get('scc') else off_icon} SCC",
-                callback_data=f"chk:tog:{div}:{idx}:scc",
+                f"{'✅' if it.get(opts[2][0]) else off_icon} {opts[2][1]}",
+                callback_data=f"chk:tog:{div}:{idx}:{opts[2][0]}",
             ),
             InlineKeyboardButton(
                 "🔄 Hapus Semua" if all_done else "🚀 Centang Semua",
@@ -6690,11 +6698,12 @@ def render_checklist_detail_view(
 
 def format_checklist_recap_text(state_dir: Path, tz: Any, division: str) -> str:
     div = _normalize_checklist_division(division)
+    opts = get_checklist_options(div)
     now_dt = datetime.now(tz)
     items = sync_checklist_orders(state_dir, tz, div, date_key=now_dt.strftime("%Y-%m-%d"))
     dp_done = sum(1 for it in items if bool(it.get("done_progress")))
     dp_not = len(items) - dp_done
-    complete = sum(1 for it in items if all(bool(it.get(k)) for k, _ in CHECKLIST_OPTIONS))
+    complete = sum(1 for it in items if all(bool(it.get(k)) for k, _ in opts))
 
     lines = [
         f"REKAP CHECKLIST PEKERJAAN — {div.upper()}",
@@ -6722,7 +6731,7 @@ def format_checklist_recap_text(state_dir: Path, tz: Any, division: str) -> str:
             info = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
             dp_ok = bool(it.get("done_progress"))
             off_icon = "❌" if dp_ok else "⬜"
-            flags = " ".join(f"[{'✅' if it.get(k) else off_icon} {lbl}]" for k, lbl in CHECKLIST_OPTIONS)
+            flags = " ".join(f"[{'✅' if it.get(k) else off_icon} {lbl}]" for k, lbl in opts)
             lines.append(f"  {idx}. {oid}{info}\n     {flags}")
         lines.append("")
     return "\n".join(lines).rstrip()
