@@ -7539,6 +7539,7 @@ def _spawn_ont_task(
     allow_fast_reboot: bool = False,
 ) -> None:
     """Jalankan Ukur / Restart ONT (IboosterDiagnosticBot) di background agar bot tetap responsif."""
+    config: BotConfig | None = context.bot_data.get("config")
     worker: LensaOntWorker = context.bot_data.setdefault("lensa_worker", LensaOntWorker())
 
     async def _run_ont() -> None:
@@ -7557,7 +7558,7 @@ def _spawn_ont_task(
             rows.append(
                 [InlineKeyboardButton("📶 Ukur / Restart ONT Lain", callback_data="prov:ont:ukur")]
             )
-            is_tech_chat = _is_tech_chat(chat_id, config, context.bot_data)
+            is_tech_chat = bool(config and _is_tech_chat(chat_id, config, context.bot_data))
             rows.append(
                 [InlineKeyboardButton("⬅️ Menu Teknisi", callback_data="menu:home")]
                 if is_tech_chat
@@ -7576,7 +7577,7 @@ def _spawn_ont_task(
                 f"❌ <b>Gagal {'Restart' if do_reboot else 'Ukur'} ONT</b> "
                 f"(<code>{html.escape(no_internet)}</code>):\n<code>{html.escape(str(exc))}</code>"
             )
-            is_tech_chat = _is_tech_chat(chat_id, config, context.bot_data)
+            is_tech_chat = bool(config and _is_tech_chat(chat_id, config, context.bot_data))
             err_rows = (
                 [[InlineKeyboardButton("⬅️ Menu Teknisi", callback_data="menu:home")]]
                 if is_tech_chat
