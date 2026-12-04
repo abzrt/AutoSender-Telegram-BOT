@@ -4711,7 +4711,16 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             )
             return
         text = format_main_menu_text(update, config, len(scheduler.get_jobs()))
-        await query.edit_message_text(text, parse_mode="HTML", reply_markup=build_main_menu_keyboard())
+        try:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=build_main_menu_keyboard())
+        except BadRequest:
+            if update.effective_chat:
+                await context.bot.send_message(
+                    chat_id=update.effective_chat.id,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=build_main_menu_keyboard(),
+                )
         return
 
     if data == "tech:menu":
@@ -4823,15 +4832,23 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             context.user_data["active_division"] = "provisioning"
         chat_id = update.effective_chat.id if update.effective_chat else "N/A"
         div_count = sum(1 for j in context.bot_data.get("jobs", []) if (j.division or "") == "provisioning")
-        await query.edit_message_text(
+        prov_txt = (
             "<b>📦 Menu Provisioning</b>\n\n"
             "Terintegrasi dengan aplikasi <b>ADING Mobile → WFM FLOW</b>.\n"
             f"📅 Jadwal tersimpan (Provisioning): <b>{div_count}</b>\n"
             f"🆔 Chat ID aktif: <code>{chat_id}</code>\n\n"
-            "Pilih menu Provisioning di bawah ini:",
-            parse_mode="HTML",
-            reply_markup=build_provisioning_menu_keyboard(),
+            "Pilih menu Provisioning di bawah ini:"
         )
+        try:
+            await query.edit_message_text(prov_txt, parse_mode="HTML", reply_markup=build_provisioning_menu_keyboard())
+        except BadRequest:
+            if update.effective_chat:
+                await context.bot.send_message(
+                    chat_id=update.effective_chat.id,
+                    text=prov_txt,
+                    parse_mode="HTML",
+                    reply_markup=build_provisioning_menu_keyboard(),
+                )
         return
 
     if data in ("sto:menu", "sto:frompicker"):
