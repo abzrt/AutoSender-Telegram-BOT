@@ -6567,14 +6567,14 @@ def render_checklist_list_view(
                 cust = str(it.get("customer") or "").strip()
                 extra = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
                 flags = " | ".join(
-                    f"{'☑️' if it.get(k) else '⬜'} {lbl}" for k, lbl in CHECKLIST_OPTIONS
+                    f"{'✅' if it.get(k) else '❌'} {lbl}" for k, lbl in CHECKLIST_OPTIONS
                 )
-                lines.append(f"  <b>{idx + 1}. {html.escape(oid)}</b>{html.escape(extra)}\n     {flags}")
-                all_done = all(bool(it.get(k)) for k, _ in CHECKLIST_OPTIONS)
+                dp_ok = bool(it.get("done_progress"))
+                lines.append(f"  {'✅' if dp_ok else '❌'} <b>{idx + 1}. {html.escape(oid)}</b>{html.escape(extra)}\n     {flags}")
                 buttons.append(
                     [
                         InlineKeyboardButton(
-                            f"{idx + 1}. {oid[:22]} {'✅' if all_done else '🚀'}",
+                            f"{'✅' if dp_ok else '❌'} {idx + 1}. {oid[:20]}",
                             callback_data=f"chk:ltog:{div}:{page}:{idx}:all",
                         )
                     ]
@@ -6582,15 +6582,15 @@ def render_checklist_list_view(
                 buttons.append(
                     [
                         InlineKeyboardButton(
-                            f"{'✅' if it.get('done_progress') else '⬜'} Done Progress",
+                            f"{'✅' if it.get('done_progress') else '❌'} Done Progress",
                             callback_data=f"chk:ltog:{div}:{page}:{idx}:done_progress",
                         ),
                         InlineKeyboardButton(
-                            f"{'✅' if it.get('tech_closed') else '⬜'} Tech Closed",
+                            f"{'✅' if it.get('tech_closed') else '❌'} Tech Closed",
                             callback_data=f"chk:ltog:{div}:{page}:{idx}:tech_closed",
                         ),
                         InlineKeyboardButton(
-                            f"{'✅' if it.get('scc') else '⬜'} SCC",
+                            f"{'✅' if it.get('scc') else '❌'} SCC",
                             callback_data=f"chk:ltog:{div}:{page}:{idx}:scc",
                         ),
                     ]
@@ -6639,7 +6639,7 @@ def render_checklist_detail_view(
     cust = str(it.get("customer") or "-")
     tech = str(it.get("tech") or "-")
     area = str(it.get("area") or "-")
-    status_lines = [f"• {'✅' if it.get(k) else '⬜'} <b>{lbl}</b>" for k, lbl in CHECKLIST_OPTIONS]
+    status_lines = [f"• {'✅' if it.get(k) else '❌'} <b>{lbl}</b>" for k, lbl in CHECKLIST_OPTIONS]
     detail_rows = [
         f"• <b>No Order / WO:</b> <code>{html.escape(oid)}</code>",
         f"• <b>Pelanggan / Inet:</b> <code>{html.escape(cust)}</code>",
@@ -6658,17 +6658,17 @@ def render_checklist_detail_view(
     buttons = [
         [
             InlineKeyboardButton(
-                f"{'✅' if it.get('done_progress') else '⬜'} Done Progress",
+                f"{'✅' if it.get('done_progress') else '❌'} Done Progress",
                 callback_data=f"chk:tog:{div}:{idx}:done_progress",
             ),
             InlineKeyboardButton(
-                f"{'✅' if it.get('tech_closed') else '⬜'} Tech Closed",
+                f"{'✅' if it.get('tech_closed') else '❌'} Tech Closed",
                 callback_data=f"chk:tog:{div}:{idx}:tech_closed",
             ),
         ],
         [
             InlineKeyboardButton(
-                f"{'✅' if it.get('scc') else '⬜'} SCC",
+                f"{'✅' if it.get('scc') else '❌'} SCC",
                 callback_data=f"chk:tog:{div}:{idx}:scc",
             ),
             InlineKeyboardButton(
@@ -6688,14 +6688,14 @@ def format_checklist_recap_text(state_dir: Path, tz: Any, division: str) -> str:
     div = _normalize_checklist_division(division)
     now_dt = datetime.now(tz)
     items = sync_checklist_orders(state_dir, tz, div, date_key=now_dt.strftime("%Y-%m-%d"))
+    dp_done = sum(1 for it in items if bool(it.get("done_progress")))
+    dp_not = len(items) - dp_done
     complete = sum(1 for it in items if all(bool(it.get(k)) for k, _ in CHECKLIST_OPTIONS))
-    partial = sum(1 for it in items if any(bool(it.get(k)) for k, _ in CHECKLIST_OPTIONS) and not all(bool(it.get(k)) for k, _ in CHECKLIST_OPTIONS))
-    empty = len(items) - complete - partial
 
     lines = [
         f"REKAP CHECKLIST PEKERJAAN — {div.upper()}",
         f"Waktu: {now_dt.strftime('%d/%m/%Y %H:%M %Z')}",
-        f"Lengkap (3/3): {complete} | Proses: {partial} | Belum: {empty}",
+        f"Done Progress: {dp_done}/{len(items)} | Belum: {dp_not} | Lengkap (3/3): {complete}",
         "",
     ]
     if not items:
@@ -6716,8 +6716,9 @@ def format_checklist_recap_text(state_dir: Path, tz: Any, division: str) -> str:
             oid = str(it.get("order_id") or "-")
             cust = str(it.get("customer") or "").strip()
             info = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
-            flags = " ".join(f"[{'✅' if it.get(k) else '⬜'} {lbl}]" for k, lbl in CHECKLIST_OPTIONS)
-            lines.append(f"  {idx}. {oid}{info}\n     {flags}")
+            dp_mark = "✅" if it.get("done_progress") else "❌"
+            flags = " ".join(f"[{'✅' if it.get(k) else '❌'} {lbl}]" for k, lbl in CHECKLIST_OPTIONS)
+            lines.append(f"  {dp_mark} {idx}. {oid}{info}\n     {flags}")
         lines.append("")
     return "\n".join(lines).rstrip()
 
