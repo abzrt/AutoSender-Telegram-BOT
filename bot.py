@@ -114,7 +114,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     WO_ASK_QUERY,
     CHK_ASK_ORDER,
     TECH_ADD_INPUT,
-) = range(25)
+    TECH_REG_INPUT,
+) = range(26)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -1629,8 +1630,33 @@ def is_admin(update: Update, config: BotConfig, bot_data: dict[str, Any] | None 
     return bool(user and user.id in all_admins)
 
 
+AVAILABLE_TECH_DIVISIONS = ("ASSURANCE", "MAINTENANCE", "PROVISIONING")
+
+
+def normalize_tech_sto(raw: str) -> str:
+    val = str(raw or "").strip().upper()
+    return val if val in AVAILABLE_STOS else ""
+
+
+def normalize_tech_division(raw: str) -> str:
+    val = str(raw or "").strip().upper()
+    aliases = {
+        "ASSUR": "ASSURANCE",
+        "ASSURANCE": "ASSURANCE",
+        " gangguan": "ASSURANCE",
+        "GANGGUAN": "ASSURANCE",
+        "MT": "MAINTENANCE",
+        "MAINT": "MAINTENANCE",
+        "MAINTENANCE": "MAINTENANCE",
+        "PROV": "PROVISIONING",
+        "PROVI": "PROVISIONING",
+        "PROVISIONING": "PROVISIONING",
+    }
+    return aliases.get(val, "")
+
+
 def load_tech_users(state_dir: Path) -> dict[str, dict[str, str]]:
-    """Muat daftar teknisi Assurance/Maintenance yang diizinkan akses terbatas."""
+    """Muat daftar teknisi terverifikasi (akses terbatas) lengkap dengan STO & Divisi."""
     path = state_dir / "tech_access.json"
     if not path.exists():
         return {}
@@ -1641,6 +1667,10 @@ def load_tech_users(state_dir: Path) -> dict[str, dict[str, str]]:
                 str(k).strip(): {
                     "name": str(v.get("name") or "").strip(),
                     "nik": str(v.get("nik") or "").strip(),
+                    "sto": normalize_tech_sto(str(v.get("sto") or "")) or str(v.get("sto") or "").strip().upper(),
+                    "division": normalize_tech_division(str(v.get("division") or "")) or str(v.get("division") or "").strip().upper(),
+                    "username": str(v.get("username") or "").strip(),
+                    "approved_at": str(v.get("approved_at") or "").strip(),
                 }
                 for k, v in loaded.items()
                 if isinstance(v, dict) and str(k).strip().lstrip("-").isdigit()
@@ -1657,6 +1687,40 @@ def save_tech_users(state_dir: Path, data: dict[str, dict[str, str]]) -> None:
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as exc:
         logger.warning("Gagal menyimpan tech_access.json: %s", exc)
+
+
+def load_tech_pending(state_dir: Path) -> dict[str, dict[str, str]]:
+    """Muat daftar pengajuan verifikasi teknisi yang menunggu persetujuan admin."""
+    path = state_dir / "tech_pending.json"
+    if not path.exists():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return {
+                str(k).strip(): {
+                    "name": str(v.get("name") or "").strip(),
+                    "nik": str(v.get("nik") or "").strip(),
+                    "sto": str(v.get("sto") or "").strip().upper(),
+                    "division": str(v.get("division") or "").strip().upper(),
+                    "username": str(v.get("username") or "").strip(),
+                    "requested_at": str(v.get("requested_at") or "").strip(),
+                }
+                for k, v in loaded.items()
+                if isinstance(v, dict) and str(k).strip().lstrip("-").isdigit()
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def save_tech_pending(state_dir: Path, data: dict[str, dict[str, str]]) -> None:
+    path = state_dir / "tech_pending.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Gagal menyimpan tech_pending.json: %s", exc)
 
 
 def get_tech_user(update: Update, config: BotConfig) -> dict[str, str] | None:
@@ -1683,19 +1747,49 @@ def build_tech_menu_keyboard() -> InlineKeyboardMarkup:
 
 def format_techs_menu(state_dir: Path) -> tuple[str, InlineKeyboardMarkup]:
     techs = load_tech_users(state_dir)
+    pending = load_tech_pending(state_dir)
     lines = [
-        "<b>👷 Kelola Teknisi (Akses Terbatas)</b>\n",
-        "Teknisi terdaftar hanya bisa membuka 2 menu: <b>Assign INC</b> &amp; <b>Ukur / Restart ONT</b>.\n",
+        "<b>👷 Database &amp; Kelola Teknisi</b>\n",
+        "Teknisi terverifikasi hanya bisa membuka 2 menu: <b>Assign INC</b> (terkunci ke profil) &amp; <b>Ukur / Restart ONT</b>.\n",
     ]
     buttons: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton("➕ Tambah Teknisi (ID | Nama | NIK)", callback_data="tech:add")]
+        [InlineKeyboardButton("➕ Tambah Teknisi Manual", callback_data="tech:add")]
     ]
+    if pending:
+        lines.append(f"<b>⏳ Menunggu Verifikasi Admin ({len(pending)}):</b>")
+        for uid, pinfo in sorted(pending.items()):
+            nm = pinfo.get("name") or "-"
+            nk = pinfo.get("nik") or "-"
+            st = pinfo.get("sto") or "-"
+            dv = pinfo.get("division") or "-"
+            lines.append(
+                f"• <code>{html.escape(uid)}</code> — <b>{html.escape(nm)}</b> | {html.escape(nk)} | <b>{html.escape(st)}</b> | {html.escape(dv)}"
+            )
+            buttons.append(
+                [
+                    InlineKeyboardButton(f"✅ Setujui {nm[:14]}", callback_data=f"tech:approve:{uid}"),
+                    InlineKeyboardButton(f"❌ Tolak {nm[:14]}", callback_data=f"tech:reject:{uid}"),
+                ]
+            )
+        lines.append("")
+
     if techs:
-        for uid, info in sorted(techs.items()):
-            nm = info.get("name") or "-"
-            nk = info.get("nik") or "-"
-            lines.append(f"• <code>{html.escape(uid)}</code> — <b>{html.escape(nm)}</b> ({html.escape(nk)})")
-            buttons.append([InlineKeyboardButton(f"🗑️ Hapus {nm[:18]} ({uid})", callback_data=f"tech:del:{uid}")])
+        lines.append(f"<b>✅ Teknisi Terverifikasi ({len(techs)}):</b>")
+        grouped: dict[str, dict[str, list[tuple[str, dict[str, str]]]]] = {}
+        for uid, info in sorted(techs.items(), key=lambda item: (item[1].get("sto") or "ZZZ", item[1].get("division") or "ZZZ", item[1].get("name") or "")):
+            st = info.get("sto") or "Belum Diatur"
+            dv = info.get("division") or "Umum"
+            grouped.setdefault(st, {}).setdefault(dv, []).append((uid, info))
+        for st, div_map in grouped.items():
+            st_count = sum(len(v) for v in div_map.values())
+            lines.append(f"\n🏢 <b>STO {html.escape(st)}</b> ({st_count})")
+            for dv, items in div_map.items():
+                lines.append(f"  📂 <i>{html.escape(dv)}</i>")
+                for uid, info in items:
+                    nm = info.get("name") or "-"
+                    nk = info.get("nik") or "-"
+                    lines.append(f"  • <b>{html.escape(nm)}</b> ({html.escape(nk)}) — <code>{html.escape(uid)}</code>")
+                    buttons.append([InlineKeyboardButton(f"🗑️ Hapus {nm[:16]} ({st}/{dv[:5]})", callback_data=f"tech:del:{uid}")])
     else:
         lines.append("<i>Belum ada teknisi terdaftar.</i>")
     buttons.append(
@@ -1707,19 +1801,36 @@ def format_techs_menu(state_dir: Path) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
 
-async def deny_access(update: Update) -> None:
-    """Kirim pesan penolakan akses untuk non-admin beserta User ID-nya."""
+async def deny_access(update: Update, *, allow_register: bool = True, state_dir: Path | None = None) -> None:
+    """Kirim pesan penolakan akses untuk non-admin beserta tombol daftar teknisi."""
     user = update.effective_user
     uid = user.id if user else "N/A"
-    msg = (
-        "⛔ <b>Akses ditolak.</b>\n"
-        "Bot ini hanya dapat digunakan oleh admin terdaftar.\n\n"
-        f"User ID kamu: <code>{uid}</code>"
-    )
+    pending_info = load_tech_pending(state_dir).get(str(uid)) if (state_dir and user) else None
+    if pending_info:
+        msg = (
+            "⏳ <b>Verifikasi Anda Sedang Menunggu Persetujuan Admin.</b>\n\n"
+            f"• Nama: <b>{html.escape(pending_info.get('name') or '-')}</b>\n"
+            f"• NIK: <code>{html.escape(pending_info.get('nik') or '-')}</code>\n"
+            f"• STO: <b>{html.escape(pending_info.get('sto') or '-')}</b>\n"
+            f"• Divisi: <b>{html.escape(pending_info.get('division') or '-')}</b>\n"
+            f"• User ID: <code>{uid}</code>"
+        )
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Ubah / Daftar Ulang", callback_data="techreg:start")]])
+    else:
+        msg = (
+            "⛔ <b>Akses belum terdaftar.</b>\n"
+            "Jika Anda teknisi Assurance / Maintenance / Provisioning, silakan ajukan verifikasi diri agar akses menu teknisi diaktifkan.\n\n"
+            f"User ID kamu: <code>{uid}</code>"
+        )
+        kb = (
+            InlineKeyboardMarkup([[InlineKeyboardButton("📝 Daftar / Verifikasi Teknisi", callback_data="techreg:start")]])
+            if allow_register
+            else None
+        )
     if update.callback_query:
-        await update.callback_query.answer("Akses ditolak (khusus admin).", show_alert=True)
+        await update.callback_query.answer("Akses ditolak / belum terverifikasi.", show_alert=True)
     elif update.message:
-        await update.message.reply_html(msg)
+        await update.message.reply_html(msg, reply_markup=kb)
 
 
 def format_admins_menu(config: BotConfig, extra_admins: set[int]) -> tuple[str, InlineKeyboardMarkup]:
@@ -2058,15 +2169,19 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         tech_info = get_tech_user(update, config)
         if tech_info is not None:
             t_lbl = tech_info.get("name") or (update.effective_user.full_name if update.effective_user else "Teknisi")
+            t_nik = tech_info.get("nik") or "-"
+            t_sto = tech_info.get("sto") or "-"
+            t_div = tech_info.get("division") or "-"
             await update.message.reply_html(
-                f"<b>👷 Menu Teknisi — {html.escape(t_lbl)}</b>\n\n"
+                f"<b>👷 Menu Teknisi — {html.escape(t_lbl)}</b>\n"
+                f"🪪 NIK: <code>{html.escape(t_nik)}</code> | 🏢 STO: <b>{html.escape(t_sto)}</b> | 📂 <b>{html.escape(t_div)}</b>\n\n"
                 "Akses Anda khusus untuk:\n"
-                "• <b>Assign INC</b> (otomatis sesuai nama/NIK Anda)\n"
+                "• <b>Assign INC</b> (terkunci ke profil &amp; STO Anda)\n"
                 "• <b>Ukur / Restart ONT</b>",
                 reply_markup=build_tech_menu_keyboard(),
             )
             return
-        await deny_access(update)
+        await deny_access(update, state_dir=config.schedules_file.parent)
         return
     scheduler: AsyncIOScheduler = context.bot_data["scheduler"]
     text = format_main_menu_text(update, config, len(scheduler.get_jobs()))
@@ -3876,6 +3991,11 @@ async def target_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
     await query.answer()
 
     target_type = query.data.split(":", 1)[1]
@@ -3958,6 +4078,11 @@ async def preset_new_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
     await query.answer()
     context.user_data.pop("new_preset", None)
     await query.edit_message_text(
@@ -4288,6 +4413,11 @@ async def admin_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
     await query.answer()
 
     await query.edit_message_text(
@@ -4399,10 +4529,14 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if not is_admin(update, config, context.bot_data):
             tech_info = get_tech_user(update, config) or {}
             t_lbl = tech_info.get("name") or (update.effective_user.full_name if update.effective_user else "Teknisi")
+            t_nik = tech_info.get("nik") or "-"
+            t_sto = tech_info.get("sto") or "-"
+            t_div = tech_info.get("division") or "-"
             await query.edit_message_text(
-                f"<b>👷 Menu Teknisi — {html.escape(t_lbl)}</b>\n\n"
+                f"<b>👷 Menu Teknisi — {html.escape(t_lbl)}</b>\n"
+                f"🪪 NIK: <code>{html.escape(t_nik)}</code> | 🏢 STO: <b>{html.escape(t_sto)}</b> | 📂 <b>{html.escape(t_div)}</b>\n\n"
                 "Akses Anda khusus untuk:\n"
-                "• <b>Assign INC</b> (otomatis sesuai nama/NIK Anda)\n"
+                "• <b>Assign INC</b> (terkunci ke profil &amp; STO Anda)\n"
                 "• <b>Ukur / Restart ONT</b>",
                 parse_mode="HTML",
                 reply_markup=build_tech_menu_keyboard(),
@@ -4415,6 +4549,76 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if data == "tech:menu":
         txt, markup = format_techs_menu(config.schedules_file.parent)
         await query.edit_message_text(txt, parse_mode="HTML", reply_markup=markup)
+        return
+
+    if data.startswith("tech:approve:"):
+        uid_app = data.split(":", 2)[2].strip()
+        state_dir = config.schedules_file.parent
+        pending = load_tech_pending(state_dir)
+        pinfo = pending.pop(uid_app, None)
+        if not pinfo:
+            txt, markup = format_techs_menu(state_dir)
+            await query.edit_message_text(f"ℹ️ Pengajuan <code>{html.escape(uid_app)}</code> sudah diproses.\n\n{txt}", parse_mode="HTML", reply_markup=markup)
+            return
+        save_tech_pending(state_dir, pending)
+        techs = load_tech_users(state_dir)
+        techs[uid_app] = {
+            "name": pinfo.get("name") or "",
+            "nik": pinfo.get("nik") or "",
+            "sto": pinfo.get("sto") or "",
+            "division": pinfo.get("division") or "",
+            "username": pinfo.get("username") or "",
+            "approved_at": datetime.now(config.timezone).isoformat(timespec="seconds"),
+        }
+        save_tech_users(state_dir, techs)
+        try:
+            await context.bot.send_message(
+                chat_id=int(uid_app),
+                text=(
+                    "✅ <b>Verifikasi Teknisi Disetujui!</b>\n\n"
+                    f"• Nama: <b>{html.escape(techs[uid_app]['name'])}</b>\n"
+                    f"• NIK: <code>{html.escape(techs[uid_app]['nik'])}</code>\n"
+                    f"• STO: <b>{html.escape(techs[uid_app]['sto'])}</b>\n"
+                    f"• Divisi: <b>{html.escape(techs[uid_app]['division'])}</b>\n\n"
+                    "Silakan gunakan menu teknisi di bawah ini:"
+                ),
+                parse_mode="HTML",
+                reply_markup=build_tech_menu_keyboard(),
+            )
+        except Exception as exc:
+            logger.warning("Gagal kirim notifikasi approval ke teknisi %s: %s", uid_app, exc)
+        txt, markup = format_techs_menu(state_dir)
+        await query.edit_message_text(
+            f"✅ Teknisi <b>{html.escape(techs[uid_app]['name'])}</b> ({html.escape(techs[uid_app]['sto'])} / {html.escape(techs[uid_app]['division'])}) disetujui.\n\n{txt}",
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
+        return
+
+    if data.startswith("tech:reject:"):
+        uid_rej = data.split(":", 2)[2].strip()
+        state_dir = config.schedules_file.parent
+        pending = load_tech_pending(state_dir)
+        pinfo = pending.pop(uid_rej, None)
+        save_tech_pending(state_dir, pending)
+        if pinfo:
+            try:
+                await context.bot.send_message(
+                    chat_id=int(uid_rej),
+                    text=(
+                        "❌ <b>Pengajuan Verifikasi Teknisi Ditolak.</b>\n"
+                        "Pastikan Nama, NIK, STO, dan Divisi benar lalu daftar ulang lewat /menu."
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception as exc:
+                logger.warning("Gagal kirim notifikasi reject ke teknisi %s: %s", uid_rej, exc)
+        txt, markup = format_techs_menu(state_dir)
+        await query.edit_message_text(
+            f"❌ Pengajuan <code>{html.escape(uid_rej)}</code> ditolak.\n\n{txt}",
+            parse_mode="HTML",
+            reply_markup=markup,
+        )
         return
 
     if data.startswith("tech:del:"):
@@ -4498,13 +4702,15 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 )
                 return
             if data == "ops:backpicker":
-                active_stos = load_sto_filter(config.schedules_file.parent)
-                raw_techs = sess.get("all_technicians") or sess.get("technicians") or []
-                sess["technicians"] = filter_technicians_by_sto(raw_techs, active_stos)
-                sess["sto_filter"] = active_stos
+                if not sess.get("tech_locked"):
+                    active_stos = load_sto_filter(config.schedules_file.parent)
+                    raw_techs = sess.get("all_technicians") or sess.get("technicians") or []
+                    sess["technicians"] = filter_technicians_by_sto(raw_techs, active_stos)
+                    sess["sto_filter"] = active_stos
                 page = 0
             elif data == "ops:resetfilter":
-                sess["filter"] = ""
+                if not sess.get("tech_locked"):
+                    sess["filter"] = ""
                 page = 0
             else:
                 try:
@@ -7668,6 +7874,11 @@ async def ont_ask_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
     await query.answer()
 
     mode = "restart" if query.data.endswith(":restart") else "ukur"
@@ -7695,6 +7906,11 @@ async def ont_receive_number(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
 
     try:
         clean_no = normalize_internet_number(update.message.text)
@@ -7720,6 +7936,11 @@ async def cmd_restartont(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
     args = context.args or []
     if not args:
         context.user_data["ont_mode"] = "restart"
@@ -7749,6 +7970,11 @@ async def cmd_ukuront(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
     args = context.args or []
     if not args:
         context.user_data["ont_mode"] = "ukur"
@@ -7906,16 +8132,21 @@ def _render_ops_picker_view(session: dict[str, Any]) -> tuple[str, InlineKeyboar
     if nav_row:
         buttons.append(nav_row)
 
-    tool_row: list[InlineKeyboardButton] = [
-        InlineKeyboardButton("🔍 Cari Nama / NIK", callback_data="ops:filter"),
-        InlineKeyboardButton(
-            f"🎛️ STO ({','.join(session.get('sto_filter') or AVAILABLE_STOS)})",
-            callback_data="sto:frompicker",
-        ),
-    ]
-    if flt:
-        tool_row.append(InlineKeyboardButton("🔄 Reset Filter", callback_data="ops:resetfilter"))
-    buttons.append(tool_row)
+    tool_row: list[InlineKeyboardButton] = []
+    if not session.get("tech_locked"):
+        tool_row.extend(
+            [
+                InlineKeyboardButton("🔍 Cari Nama / NIK", callback_data="ops:filter"),
+                InlineKeyboardButton(
+                    f"🎛️ STO ({','.join(session.get('sto_filter') or AVAILABLE_STOS)})",
+                    callback_data="sto:frompicker",
+                ),
+            ]
+        )
+        if flt:
+            tool_row.append(InlineKeyboardButton("🔄 Reset Filter", callback_data="ops:resetfilter"))
+    if tool_row:
+        buttons.append(tool_row)
 
     back_cb = "menu:home" if session.get("is_tech_only") else ("menu:assurance" if origin == "assur" else "menu:provisioning")
     back_lbl = "⬅️ Menu Teknisi" if session.get("is_tech_only") else ("⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning")
@@ -7950,10 +8181,43 @@ def _spawn_ops_search_task(
         try:
             active_stos = load_sto_filter(config.schedules_file.parent)
             res = await worker.search_order(query_text, _notify_otp, allowed_stos=AVAILABLE_STOS)
+            order_sto = str(res["sto"] or "").strip().upper()
+            if is_tech_only and auto_tech_info:
+                t_sto_lock = normalize_tech_sto(str(auto_tech_info.get("sto") or ""))
+                if t_sto_lock and order_sto and t_sto_lock != order_sto:
+                    await status_msg.edit_text(
+                        f"⛔ <b>Order di luar STO Anda!</b>\n\n"
+                        f"• Order <code>{html.escape(query_text)}</code> milik STO: <b>{html.escape(order_sto)}</b>\n"
+                        f"• Akun Anda terdaftar di STO: <b>{html.escape(t_sto_lock)}</b>\n\n"
+                        "Assign dibatalkan agar tidak salah STO.",
+                        parse_mode="HTML",
+                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Menu Teknisi", callback_data="menu:home")]]),
+                    )
+                    return
+
             all_techs = res["technicians"]
-            filtered_techs = filter_technicians_by_sto(all_techs, active_stos)
+            tech_sto_scope = (
+                [normalize_tech_sto(str(auto_tech_info.get("sto") or ""))]
+                if (is_tech_only and auto_tech_info and normalize_tech_sto(str(auto_tech_info.get("sto") or "")))
+                else active_stos
+            )
+            filtered_techs = filter_technicians_by_sto(all_techs, tech_sto_scope)
             eff_filter = tech_filter
-            if not eff_filter and auto_tech_info:
+            tech_locked = False
+            if is_tech_only and auto_tech_info:
+                a_nik = str(auto_tech_info.get("nik") or "").strip()
+                a_name = str(auto_tech_info.get("name") or "").strip()
+                matched_self: list[dict[str, str]] = []
+                if a_nik:
+                    matched_self = [t for t in filtered_techs if a_nik in t["value"] or a_nik in t["label"]]
+                if not matched_self and a_name:
+                    name_low = a_name.lower()
+                    matched_self = [t for t in filtered_techs if name_low in t["label"].lower()]
+                if a_nik or a_name:
+                    tech_locked = True
+                    filtered_techs = matched_self
+                    eff_filter = a_nik or a_name
+            elif not eff_filter and auto_tech_info:
                 a_nik = str(auto_tech_info.get("nik") or "").strip()
                 a_name = str(auto_tech_info.get("name") or "").strip()
                 if a_nik and any(a_nik in t["value"] or a_nik in t["label"] for t in filtered_techs):
@@ -7968,11 +8232,12 @@ def _spawn_ops_search_task(
                 "sto": res["sto"],
                 "all_technicians": all_techs,
                 "technicians": filtered_techs,
-                "sto_filter": active_stos,
+                "sto_filter": tech_sto_scope,
                 "filter": eff_filter,
                 "page": 0,
                 "origin": origin,
                 "is_tech_only": is_tech_only,
+                "tech_locked": tech_locked,
             }
             context.bot_data.setdefault("ops_pending", {})[chat_id] = sess
             text, markup = _render_ops_picker_view(sess)
@@ -8094,6 +8359,11 @@ async def ops_assign_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
     if not is_admin(update, config, context.bot_data) and query.data.endswith(":prov"):
         await deny_access(update)
         return ConversationHandler.END
@@ -8120,6 +8390,11 @@ async def ops_receive_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
 
     parts = update.message.text.strip().split(None, 1)
     query_text = parts[0].strip().upper()
@@ -8158,6 +8433,11 @@ async def ops_filter_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
     await query.answer()
     await query.edit_message_text(
         "<b>🔍 Cari Teknisi (Lensa Ops)</b>\n\n"
@@ -8175,6 +8455,11 @@ async def ops_receive_filter(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
 
     sess = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id)
     if not sess:
@@ -8199,6 +8484,11 @@ async def ops_reason_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
     await query.answer()
     chat = update.effective_chat
     sess = context.bot_data.get("ops_pending", {}).get(chat.id) if chat else None
@@ -8227,6 +8517,11 @@ async def ops_receive_reason(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
 
     sess = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id)
     chosen = sess.get("chosen") if sess else None
@@ -8270,6 +8565,11 @@ async def cmd_assign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
 
     args = context.args or []
     tech_only = not is_admin(update, config, context.bot_data)
@@ -8317,11 +8617,12 @@ async def tech_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return ConversationHandler.END
     await query.answer()
     await query.edit_message_text(
-        "<b>➕ Tambah Teknisi (Akses Terbatas)</b>\n\n"
+        "<b>➕ Tambah Teknisi (Database per STO &amp; Divisi)</b>\n\n"
         "Ketik data teknisi dengan format:\n"
-        "<code>USER_ID | NAMA_TEKNISI | NIK</code>\n"
-        "Contoh: <code>5123456789 | RA'AFIANSYAH | 16995123</code>\n\n"
-        "<i>(Nama/NIK dipakai otomatis memfilter teknisi saat Assign INC.)</i>",
+        "<code>USER_ID | NAMA | NIK | STO | DIVISI</code>\n"
+        "Contoh: <code>5123456789 | RA'AFIANSYAH | 16995123 | NNK | ASSURANCE</code>\n\n"
+        "• STO valid: <code>NNK</code>, <code>SNY</code>, <code>MLN</code>, <code>TPE</code>\n"
+        "• Divisi valid: <code>ASSURANCE</code>, <code>MAINTENANCE</code>, <code>PROVISIONING</code>",
         parse_mode="HTML",
         reply_markup=build_cancel_keyboard(),
     )
@@ -8338,15 +8639,131 @@ async def tech_add_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     segs = [s.strip() for s in update.message.text.strip().split("|")]
     uid_raw = segs[0] if segs else ""
     if not uid_raw.lstrip("-").isdigit():
-        await update.message.reply_html("User ID harus angka. Contoh: <code>5123456789 | RA'AFIANSYAH | 16995123</code>")
+        await update.message.reply_html(
+            "User ID harus angka.\nContoh: <code>5123456789 | RA'AFIANSYAH | 16995123 | NNK | ASSURANCE</code>"
+        )
         return TECH_ADD_INPUT
     t_name = segs[1] if len(segs) > 1 else ""
     t_nik = segs[2] if len(segs) > 2 else ""
+    t_sto = normalize_tech_sto(segs[3]) if len(segs) > 3 and segs[3] else ""
+    t_div = normalize_tech_division(segs[4]) if len(segs) > 4 and segs[4] else ""
+    if len(segs) > 3 and segs[3] and not t_sto:
+        await update.message.reply_html("STO tidak valid. Gunakan: <code>NNK</code>, <code>SNY</code>, <code>MLN</code>, atau <code>TPE</code>.")
+        return TECH_ADD_INPUT
+    if len(segs) > 4 and segs[4] and not t_div:
+        await update.message.reply_html("Divisi tidak valid. Gunakan: <code>ASSURANCE</code>, <code>MAINTENANCE</code>, atau <code>PROVISIONING</code>.")
+        return TECH_ADD_INPUT
     techs = load_tech_users(config.schedules_file.parent)
-    techs[uid_raw] = {"name": t_name, "nik": t_nik}
+    techs[uid_raw] = {
+        "name": t_name,
+        "nik": t_nik,
+        "sto": t_sto,
+        "division": t_div,
+        "username": "",
+        "approved_at": datetime.now(config.timezone).isoformat(timespec="seconds"),
+    }
     save_tech_users(config.schedules_file.parent, techs)
     txt, markup = format_techs_menu(config.schedules_file.parent)
     await update.message.reply_html(f"✅ Teknisi ditambahkan.\n\n{txt}", reply_markup=markup)
+    return ConversationHandler.END
+
+
+async def tech_reg_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Alur verifikasi mandiri untuk teknisi yang belum terdaftar."""
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return ConversationHandler.END
+    await query.answer()
+    await query.edit_message_text(
+        "<b>📝 Verifikasi / Pendaftaran Teknisi</b>\n\n"
+        f"User ID Anda: <code>{user.id}</code>\n\n"
+        "Kirim data diri Anda dengan format:\n"
+        "<code>NAMA | NIK | STO | DIVISI</code>\n\n"
+        "Contoh:\n"
+        "<code>RA'AFIANSYAH | 16995123 | NNK | ASSURANCE</code>\n\n"
+        "• Pilihan STO: <code>NNK</code>, <code>SNY</code>, <code>MLN</code>, <code>TPE</code>\n"
+        "• Pilihan Divisi: <code>ASSURANCE</code>, <code>MAINTENANCE</code>, <code>PROVISIONING</code>",
+        parse_mode="HTML",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return TECH_REG_INPUT
+
+
+async def tech_reg_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_user:
+        return TECH_REG_INPUT
+    config: BotConfig = context.bot_data["config"]
+    user = update.effective_user
+    segs = [s.strip() for s in update.message.text.strip().split("|")]
+    if len(segs) < 4:
+        await update.message.reply_html(
+            "❌ Format belum lengkap. Wajib 4 kolom dipisah <code>|</code>:\n"
+            "<code>NAMA | NIK | STO | DIVISI</code>\n"
+            "Contoh: <code>RA'AFIANSYAH | 16995123 | NNK | ASSURANCE</code>"
+        )
+        return TECH_REG_INPUT
+
+    t_name = segs[0].strip()
+    t_nik = segs[1].strip()
+    t_sto = normalize_tech_sto(segs[2])
+    t_div = normalize_tech_division(segs[3])
+
+    if not t_name or not t_nik or " " in t_nik:
+        await update.message.reply_html("❌ Nama dan NIK wajib diisi (NIK tanpa spasi).")
+        return TECH_REG_INPUT
+    if not t_sto:
+        await update.message.reply_html("❌ STO tidak valid. Pilih: <code>NNK</code>, <code>SNY</code>, <code>MLN</code>, atau <code>TPE</code>.")
+        return TECH_REG_INPUT
+    if not t_div:
+        await update.message.reply_html("❌ Divisi tidak valid. Pilih: <code>ASSURANCE</code>, <code>MAINTENANCE</code>, atau <code>PROVISIONING</code>.")
+        return TECH_REG_INPUT
+
+    state_dir = config.schedules_file.parent
+    pending = load_tech_pending(state_dir)
+    uname = f"@{user.username}" if user.username else user.full_name
+    uid_str = str(user.id)
+    pending[uid_str] = {
+        "name": t_name,
+        "nik": t_nik,
+        "sto": t_sto,
+        "division": t_div,
+        "username": uname,
+        "requested_at": datetime.now(config.timezone).isoformat(timespec="seconds"),
+    }
+    save_tech_pending(state_dir, pending)
+
+    await update.message.reply_html(
+        "✅ <b>Pengajuan verifikasi terkirim ke Admin!</b>\n\n"
+        f"• Nama: <b>{html.escape(t_name)}</b>\n"
+        f"• NIK: <code>{html.escape(t_nik)}</code>\n"
+        f"• STO: <b>{html.escape(t_sto)}</b>\n"
+        f"• Divisi: <b>{html.escape(t_div)}</b>\n\n"
+        "Mohon tunggu persetujuan Admin. Anda akan mendapat notifikasi otomatis setelah disetujui."
+    )
+
+    admin_ids = set(config.admin_ids) | set(context.bot_data.get("extra_admins", set()))
+    notify_html = (
+        "🔔 <b>Pengajuan Verifikasi Teknisi Baru</b>\n\n"
+        f"• User ID: <code>{uid_str}</code> ({html.escape(uname)})\n"
+        f"• Nama: <b>{html.escape(t_name)}</b>\n"
+        f"• NIK: <code>{html.escape(t_nik)}</code>\n"
+        f"• STO: <b>{html.escape(t_sto)}</b>\n"
+        f"• Divisi: <b>{html.escape(t_div)}</b>"
+    )
+    notify_kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Setujui", callback_data=f"tech:approve:{uid_str}"),
+                InlineKeyboardButton("❌ Tolak", callback_data=f"tech:reject:{uid_str}"),
+            ]
+        ]
+    )
+    for aid in sorted(admin_ids):
+        try:
+            await context.bot.send_message(chat_id=aid, text=notify_html, parse_mode="HTML", reply_markup=notify_kb)
+        except Exception as exc:
+            logger.warning("Gagal kirim notif verifikasi ke admin %s: %s", aid, exc)
     return ConversationHandler.END
 
 
@@ -8411,6 +8828,11 @@ async def chk_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
+    if update.effective_chat:
+        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
+        if sess_chk.get("tech_locked"):
+            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
+            return ConversationHandler.END
     await query.answer()
     parts = query.data.split(":")
     division = _normalize_checklist_division(parts[2] if len(parts) > 2 else "provisioning")
@@ -8702,6 +9124,7 @@ def main() -> None:
             CommandHandler(["wo", "ao", "sc"], cmd_wo),
             CallbackQueryHandler(chk_add_start, pattern=r"^chk:add:(provisioning|assurance|maintenance)$"),
             CallbackQueryHandler(tech_add_start, pattern=r"^tech:add$"),
+            CallbackQueryHandler(tech_reg_start, pattern=r"^techreg:start$"),
         ],
         states={
             ASK_TARGET: [
@@ -8811,6 +9234,9 @@ def main() -> None:
             TECH_ADD_INPUT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, tech_add_save),
             ],
+            TECH_REG_INPUT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, tech_reg_save),
+            ],
         },
         fallbacks=[
             CallbackQueryHandler(wiz_cancel, pattern=r"^wiz:cancel$"),
@@ -8818,7 +9244,7 @@ def main() -> None:
             CommandHandler(["start", "help", "menu"], wiz_fallback_menu),
             CallbackQueryHandler(
                 wiz_fallback_callback,
-                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:add$)tech:)",
+                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:add$)tech:|(?!techreg:start$)techreg:)",
             ),
         ],
         allow_reentry=True,
