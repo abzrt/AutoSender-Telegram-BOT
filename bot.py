@@ -4141,11 +4141,6 @@ async def target_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
     await query.answer()
 
     target_type = query.data.split(":", 1)[1]
@@ -4228,11 +4223,6 @@ async def preset_new_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
     await query.answer()
     context.user_data.pop("new_preset", None)
     await query.edit_message_text(
@@ -4563,11 +4553,6 @@ async def admin_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
     await query.answer()
 
     await query.edit_message_text(
@@ -8025,11 +8010,6 @@ async def ont_ask_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
     await query.answer()
 
     mode = "restart" if query.data.endswith(":restart") else "ukur"
@@ -8057,11 +8037,6 @@ async def ont_receive_number(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
 
     try:
         clean_no = normalize_internet_number(update.message.text)
@@ -8087,11 +8062,6 @@ async def cmd_restartont(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
     args = context.args or []
     if not args:
         context.user_data["ont_mode"] = "restart"
@@ -8121,11 +8091,6 @@ async def cmd_ukuront(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
     args = context.args or []
     if not args:
         context.user_data["ont_mode"] = "ukur"
@@ -8511,18 +8476,13 @@ async def ops_assign_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
-    if not is_admin(update, config, context.bot_data) and query.data.endswith(":prov"):
+    tech_info = get_tech_user(update, config) or {}
+    is_prov_tech = (not is_admin(update, config, context.bot_data)) and (tech_info.get("division") == "PROVISIONING")
+    if not is_admin(update, config, context.bot_data) and query.data.endswith(":prov") and not is_prov_tech:
         await deny_access(update)
         return ConversationHandler.END
     await query.answer()
 
-    tech_info = get_tech_user(update, config) or {}
-    is_prov_tech = (not is_admin(update, config, context.bot_data)) and (tech_info.get("division") == "PROVISIONING")
     origin = "prov" if (is_prov_tech or (is_admin(update, config, context.bot_data) and not query.data.endswith(":assur"))) else "assur"
     context.user_data["ops_origin"] = origin
     title = "👷 Assign WO / AO / SC (Lensa Ops)" if origin == "prov" else "👷 Assign INC Assurance (Lensa Ops)"
@@ -8615,11 +8575,6 @@ async def ops_receive_filter(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
 
     sess = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id)
     if not sess:
@@ -8644,11 +8599,6 @@ async def ops_reason_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
     await query.answer()
     chat = update.effective_chat
     sess = context.bot_data.get("ops_pending", {}).get(chat.id) if chat else None
@@ -8677,11 +8627,6 @@ async def ops_receive_reason(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
 
     sess = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id)
     chosen = sess.get("chosen") if sess else None
@@ -9150,11 +9095,6 @@ async def chk_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
     await query.answer()
     parts = query.data.split(":")
     division = _normalize_checklist_division(parts[2] if len(parts) > 2 else "provisioning")
