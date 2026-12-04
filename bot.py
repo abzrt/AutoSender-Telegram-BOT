@@ -6603,6 +6603,10 @@ def sync_checklist_orders(
         return raw_items
     filtered_items: list[dict[str, Any]] = []
     for raw_idx, it in enumerate(raw_items):
+        oid_up = str(it.get("order_id") or "").strip().upper()
+        tech_up = str(it.get("tech") or "").strip().upper()
+        if div == "provisioning" and (oid_up.startswith("INC") or "[ASSURANCE]" in tech_up or "/ASSURANCE]" in tech_up):
+            continue
         hay = f"{it.get('area') or ''} {it.get('tech') or ''}".upper()
         matched_stos = {s for s in AVAILABLE_STOS if s in hay}
         if matched_stos and not (matched_stos & active_stos):
@@ -7886,10 +7890,11 @@ def _spawn_ops_assign_task(
                 or order_data.get("summary")
                 or ""
             ).strip()
+            is_assur = origin == "assur" or query_text.upper().startswith("INC") or "ASSURANCE]" in tech_label.upper()
             record_checklist_order(
                 config.schedules_file.parent,
                 config.tzinfo,
-                "assurance" if origin == "assur" else "provisioning",
+                "assurance" if is_assur else "provisioning",
                 query_text,
                 customer=cust_val[:60],
                 tech=tech_label,
@@ -8111,7 +8116,7 @@ async def cmd_assign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
     args = context.args or []
     if not args:
-        context.user_data["ops_origin"] = "prov"
+        context.user_data.pop("ops_origin", None)
         await update.message.reply_html(
             "<b>👷 Assign WO Provisioning / INC Assurance (Lensa Ops)</b>\n\n"
             "Silakan langsung ketik nomor <b>WO</b> atau <b>INC</b> (contoh: <code>WO069272106</code> atau <code>INC55411910</code>):",
