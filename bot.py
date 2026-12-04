@@ -8344,7 +8344,24 @@ def _spawn_ops_search_task(
     async def _run() -> None:
         try:
             active_stos = load_sto_filter(config.schedules_file.parent)
-            res = await worker.search_order(query_text, _notify_otp, allowed_stos=AVAILABLE_STOS)
+            try:
+                res = await worker.search_order(query_text, _notify_otp, allowed_stos=AVAILABLE_STOS)
+            except Exception as first_exc:
+                if query_text.upper().startswith(("AO", "SC")):
+                    wfm_worker: WfmFlowWorker | None = context.bot_data.get("wfm_worker")
+                    if wfm_worker is None:
+                        raise first_exc
+                    try:
+                        await status_msg.edit_text(
+                            f"🔄 Mengonversi <code>{html.escape(query_text)}</code> ke nomor WO via WFM FLOW...",
+                            parse_mode="HTML",
+                        )
+                    except TelegramError:
+                        pass
+                    resolved_wo = await wfm_worker.resolve_wonum(query_text, _notify_otp)
+                    res = await worker.search_order(resolved_wo, _notify_otp, allowed_stos=AVAILABLE_STOS)
+                else:
+                    raise first_exc
             order_sto = str(res["sto"] or "").strip().upper()
             if is_tech_only and auto_tech_info:
                 t_sto_lock = normalize_tech_sto(str(auto_tech_info.get("sto") or ""))

@@ -494,6 +494,28 @@ class WfmFlowWorker:
 
         raise RuntimeError(f"Order dengan No AO/SC '{q_clean}' tidak ditemukan di tabel /workorder FLOW.")
 
+    async def resolve_wonum(
+        self,
+        query: str,
+        notify_otp_cb: Callable[[str], Awaitable[None]] | None = None,
+    ) -> str:
+        """Resolve No AO / No SC menjadi WONUM menggunakan sesi WFM FLOW."""
+        raw_query = (query or "").strip()
+        if not raw_query:
+            raise ValueError("WONUM / No AO / No SC tidak boleh kosong.")
+        if re.fullmatch(r"WO\d{5,}", raw_query, re.IGNORECASE):
+            return raw_query.upper()
+        async with self._lock:
+            page = await self._ensure_browser()
+            cur = page.url.lower()
+            if not any(p in cur for p in ("/home", "/dashboard", "/workorder", "/editworkorder")):
+                await page.goto(f"{FLOW_BASE_URL}/home", wait_until="domcontentloaded", timeout=30000)
+                await asyncio.sleep(0.8)
+                cur = page.url.lower()
+            if "/unauthorize" in cur or cur.rstrip("/") == FLOW_BASE_URL or "/otp" in cur or "/login" in cur or "about:blank" in cur:
+                await self._perform_login_and_otp(page, notify_otp_cb)
+            return await self._resolve_wonum_from_sc_or_ao(page, raw_query)
+
     async def capture_workorder(
         self,
         wonum: str,
