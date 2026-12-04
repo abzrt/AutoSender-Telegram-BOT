@@ -6319,6 +6319,7 @@ def record_checklist_order(
     order_id: str,
     customer: str = "",
     tech: str = "",
+    area: str = "",
     date_key: str | None = None,
 ) -> None:
     """Tambahkan order ke checklist harian tanpa menimpa status ceklist yang sudah ada."""
@@ -6326,6 +6327,7 @@ def record_checklist_order(
     oid = (order_id or "").strip().upper()
     cust = (customer or "").strip()
     tname = (tech or "").strip()
+    aname = (area or "").strip()
     if not oid and not cust:
         return
     dkey = date_key or datetime.now(tz).strftime("%Y-%m-%d")
@@ -6344,12 +6346,15 @@ def record_checklist_order(
             existing["customer"] = cust
         if tname and not existing.get("tech"):
             existing["tech"] = tname
+        if aname and not existing.get("area"):
+            existing["area"] = aname
     else:
         items.append(
             {
                 "order_id": oid or cust,
                 "customer": cust,
                 "tech": tname,
+                "area": aname,
                 "done_progress": False,
                 "tech_closed": False,
                 "scc": False,
@@ -6379,8 +6384,27 @@ def sync_checklist_orders(
         cache = _load_assurance_closing_cache(state_dir, dkey)
         if cache:
             detail_txt = str(cache.get("detail_text") or "")
-            for inc in dict.fromkeys(re.findall(r"\bINC\d{5,}\b", detail_txt.upper())):
-                record_checklist_order(state_dir, tz, div, inc, date_key=dkey)
+            current_area = ""
+            for raw_line in detail_txt.splitlines():
+                stripped = raw_line.strip()
+                area_m = re.match(r"^═══\s+(.+?)\s+\(\d+\)\s+═══$", stripped)
+                if area_m:
+                    current_area = area_m.group(1).strip()
+                    continue
+                inc_m = re.search(r"\b(INC\d{5,})\b", stripped.upper())
+                if inc_m:
+                    inc_id = inc_m.group(1).upper()
+                    parts = [p.strip() for p in stripped.split("|")]
+                    inet = parts[1] if len(parts) > 1 else ""
+                    record_checklist_order(
+                        state_dir,
+                        tz,
+                        div,
+                        inc_id,
+                        customer=inet,
+                        area=current_area,
+                        date_key=dkey,
+                    )
     store = _load_checklist_store(state_dir)
     return list(store.get(dkey, {}).get(div, []))
 
@@ -6440,15 +6464,28 @@ def render_checklist_list_view(
             oid = str(it.get("order_id") or "-")
             cust = str(it.get("customer") or "").strip()
             tech = str(it.get("tech") or "").strip()
+            area = str(it.get("area") or "").strip()
             extra = f" — {cust}" if cust and cust.upper() != oid.upper() else ""
-            if tech:
-                extra += f" ({tech})"
+            meta_parts: list[str] = []
+            if div == "provisioning":
+                meta_parts.append(f"👷 Teknisi: {tech or '-'}")
+            elif div == "assurance":
+                if area:
+                    meta_parts.append(f"📍 Area: {area}")
+                if tech:
+                    meta_parts.append(f"👷 {tech}")
+            else:
+                if tech:
+                    meta_parts.append(f"👷 {tech}")
+                if area:
+                    meta_parts.append(f"📍 {area}")
+            meta_line = f"\n   {' • '.join(html.escape(m) for m in meta_parts)}" if meta_parts else ""
             flags = "  |  ".join(
                 f"{'☑️' if it.get(k) else '⬜'} {lbl}" for k, lbl in CHECKLIST_OPTIONS
             )
             done_cnt = sum(1 for k, _ in CHECKLIST_OPTIONS if it.get(k))
-            lines.append(f"<b>{idx + 1}. {html.escape(oid)}</b>{html.escape(extra)}\n   {flags}")
-            btn_lbl = f"{idx + 1}. {oid[:20]} • {done_cnt}/3" + (" ✅" if done_cnt == 3 else "")
+            lines.append(f"<b>{idx + 1}. {html.escape(oid)}</b>{html.escape(extra)}{meta_line}\n   {flags}")
+            btn_lbl = f"{idx + 1}. {oid[:18]}" + (f" ({tech[:10]})" if div == "provisioning" and tech else (f" ({area[-6:]})" if div == "assurance" and area else "")) + f" • {done_cnt}/3" + (" ✅" if done_cnt == 3 else "")
             buttons.append([InlineKeyboardButton(btn_lbl, callback_data=f"chk:open:{div}:{idx}")])
         lines.append("\n<i>Pilih order di bawah untuk ubah status checklist:</i>")
 
@@ -6493,13 +6530,19 @@ def render_checklist_detail_view(
     oid = str(it.get("order_id") or "-")
     cust = str(it.get("customer") or "-")
     tech = str(it.get("tech") or "-")
+    area = str(it.get("area") or "-")
     status_lines = [f"• {'✅' if it.get(k) else '⬜'} <b>{lbl}</b>" for k, lbl in CHECKLIST_OPTIONS]
+    detail_rows = [
+        f"• <b>No Order / WO:</b> <code>{html.escape(oid)}</code>",
+        f"• <b>Pelanggan / Inet:</b> <code>{html.escape(cust)}</code>",
+        f"• <b>Teknisi:</b> <code>{html.escape(tech)}</code>",
+    ]
+    if div == "assurance" or area != "-":
+        detail_rows.append(f"• <b>Area:</b> <code>{html.escape(area)}</code>")
     text = (
         f"📋 <b>Checklist Order — {div.upper()}</b>\n\n"
-        f"• <b>Order:</b> <code>{html.escape(oid)}</code>\n"
-        f"• <b>Pelanggan:</b> <code>{html.escape(cust)}</code>\n"
-        f"• <b>Teknisi:</b> <code>{html.escape(tech)}</code>\n\n"
-        "<b>Status Checklist:</b>\n"
+        + "\n".join(detail_rows)
+        + "\n\n<b>Status Checklist:</b>\n"
         + "\n".join(status_lines)
         + "\n\n<i>Klik tombol di bawah untuk centang / hapus centang:</i>"
     )
@@ -6553,9 +6596,20 @@ def format_checklist_recap_text(state_dir: Path, tz: Any, division: str) -> str:
         oid = str(it.get("order_id") or "-")
         cust = str(it.get("customer") or "").strip()
         tech = str(it.get("tech") or "").strip()
+        area = str(it.get("area") or "").strip()
         info = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
-        if tech:
-            info += f" ({tech})"
+        if div == "provisioning":
+            info += f" | Teknisi: {tech or '-'}"
+        elif div == "assurance":
+            if area:
+                info += f" | Area: {area}"
+            if tech:
+                info += f" | Teknisi: {tech}"
+        else:
+            if tech:
+                info += f" | Teknisi: {tech}"
+            if area:
+                info += f" | Area: {area}"
         flags = " ".join(f"[{'✅' if it.get(k) else '⬜'} {lbl}]" for k, lbl in CHECKLIST_OPTIONS)
         lines.append(f"{idx}. {oid}{info}\n   {flags}")
     return "\n".join(lines)
@@ -7448,6 +7502,7 @@ def _spawn_ops_assign_task(
                 query_text,
                 customer=cust_val[:60],
                 tech=tech_label,
+                area=f"STO {sto}" if sto else "",
             )
             resp_preview = str(res.get("response") or "Berhasil di-assign").strip()
             if len(resp_preview) > 250:
