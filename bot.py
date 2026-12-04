@@ -1878,11 +1878,17 @@ def is_tech_allowed(update: Update, config: BotConfig, bot_data: dict[str, Any] 
     return is_admin(update, config, bot_data) or (get_tech_user(update, config) is not None)
 
 
-def build_tech_menu_keyboard() -> InlineKeyboardMarkup:
-    """Menu terkunci khusus Teknisi Assurance & Maintenance (hanya Assign INC & Ukur/Restart ONT)."""
+def build_tech_menu_keyboard(tech_info: dict[str, str] | None = None) -> InlineKeyboardMarkup:
+    """Menu terkunci khusus Teknisi (Assurance/Maintenance -> Assign INC; Provisioning -> Assign WO/AO/SC)."""
+    div = str((tech_info or {}).get("division") or "").upper()
+    assign_btn = (
+        InlineKeyboardButton("👷 Assign WO / AO / SC (Lensa Ops)", callback_data="ops:assign:prov")
+        if div == "PROVISIONING"
+        else InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur")
+    )
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur")],
+            [assign_btn],
             [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
         ]
     )
@@ -2315,13 +2321,14 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             t_nik = tech_info.get("nik") or "-"
             t_sto = tech_info.get("sto") or "-"
             t_div = tech_info.get("division") or "-"
+            assign_desc = "Assign WO / AO / SC" if t_div == "PROVISIONING" else "Assign INC"
             await update.message.reply_html(
                 f"<b>👷 Menu Teknisi — {html.escape(t_lbl)}</b>\n"
                 f"🪪 NIK: <code>{html.escape(t_nik)}</code> | 🏢 STO: <b>{html.escape(t_sto)}</b> | 📂 <b>{html.escape(t_div)}</b>\n\n"
                 "Akses Anda khusus untuk:\n"
-                "• <b>Assign INC</b> (terkunci ke profil &amp; STO Anda)\n"
+                f"• <b>{assign_desc}</b> (terkunci ke profil &amp; STO Anda)\n"
                 "• <b>Ukur / Restart ONT</b>",
-                reply_markup=build_tech_menu_keyboard(),
+                reply_markup=build_tech_menu_keyboard(tech_info),
             )
             return
         await deny_access(update, state_dir=config.schedules_file.parent)
@@ -4675,14 +4682,15 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             t_nik = tech_info.get("nik") or "-"
             t_sto = tech_info.get("sto") or "-"
             t_div = tech_info.get("division") or "-"
+            assign_desc = "Assign WO / AO / SC" if t_div == "PROVISIONING" else "Assign INC"
             await query.edit_message_text(
                 f"<b>👷 Menu Teknisi — {html.escape(t_lbl)}</b>\n"
                 f"🪪 NIK: <code>{html.escape(t_nik)}</code> | 🏢 STO: <b>{html.escape(t_sto)}</b> | 📂 <b>{html.escape(t_div)}</b>\n\n"
                 "Akses Anda khusus untuk:\n"
-                "• <b>Assign INC</b> (terkunci ke profil &amp; STO Anda)\n"
+                f"• <b>{assign_desc}</b> (terkunci ke profil &amp; STO Anda)\n"
                 "• <b>Ukur / Restart ONT</b>",
                 parse_mode="HTML",
-                reply_markup=build_tech_menu_keyboard(),
+                reply_markup=build_tech_menu_keyboard(tech_info),
             )
             return
         text = format_main_menu_text(update, config, len(scheduler.get_jobs()))
@@ -4726,7 +4734,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     "Silakan gunakan menu teknisi di bawah ini:"
                 ),
                 parse_mode="HTML",
-                reply_markup=build_tech_menu_keyboard(),
+                reply_markup=build_tech_menu_keyboard(techs[uid_app]),
             )
         except Exception as exc:
             logger.warning("Gagal kirim notifikasi approval ke teknisi %s: %s", uid_app, exc)
@@ -8513,13 +8521,15 @@ async def ops_assign_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return ConversationHandler.END
     await query.answer()
 
-    origin = "assur" if (query.data.endswith(":assur") or not is_admin(update, config, context.bot_data)) else "prov"
+    tech_info = get_tech_user(update, config) or {}
+    is_prov_tech = (not is_admin(update, config, context.bot_data)) and (tech_info.get("division") == "PROVISIONING")
+    origin = "prov" if (is_prov_tech or (is_admin(update, config, context.bot_data) and not query.data.endswith(":assur"))) else "assur"
     context.user_data["ops_origin"] = origin
-    title = "👷 Assign INC Assurance (Lensa Ops)" if origin == "assur" else "👷 Assign WO Provisioning (Lensa Ops)"
-    example = "<code>INC55411910</code>" if origin == "assur" else "<code>WO069272106</code>"
+    title = "👷 Assign WO / AO / SC (Lensa Ops)" if origin == "prov" else "👷 Assign INC Assurance (Lensa Ops)"
+    example = "<code>WO069272106</code>, <code>AO...</code>, atau <code>SC...</code>" if origin == "prov" else "<code>INC55411910</code>"
     await query.edit_message_text(
         f"<b>{title}</b>\n\n"
-        f"Ketik nomor <b>WO Provisioning</b> atau <b>INC Assurance</b> (contoh: {example}).\n"
+        f"Ketik nomor order (contoh: {example}).\n"
         "<i>Tips: boleh langsung tambah nama/NIK teknisi di belakangnya, misal: <code>WO069272106 ARIFIN</code>.</i>",
         parse_mode="HTML",
         reply_markup=build_cancel_keyboard(),
@@ -8534,24 +8544,30 @@ async def ops_receive_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
 
     parts = update.message.text.strip().split(None, 1)
-    query_text = parts[0].strip().upper()
+    raw_q = parts[0].strip()
+    q_up = raw_q.upper()
+    query_text = raw_q if q_up.startswith(("AO", "SC")) else q_up
     tech_filter = parts[1].strip() if len(parts) > 1 else ""
     tech_only = not is_admin(update, config, context.bot_data)
-    if tech_only and not query_text.startswith("INC"):
-        await update.message.reply_html(
-            "⛔ Akses teknisi dikunci hanya untuk <b>Assign INC Assurance</b> (contoh: <code>INC55411910</code>).",
-            reply_markup=build_cancel_keyboard(),
-        )
-        return OPS_ASK_QUERY
-    origin = "assur" if tech_only else str(context.user_data.pop("ops_origin", "assur" if query_text.startswith("INC") else "prov"))
-    auto_tech = get_tech_user(update, config) or ({"name": update.effective_user.full_name} if update.effective_user else None)
+    auto_tech = get_tech_user(update, config) or ({"name": getattr(update.effective_user, "full_name", "") or ""} if update.effective_user else None)
+    tech_div = str((auto_tech or {}).get("division") or "").upper()
+    if tech_only:
+        if tech_div == "PROVISIONING":
+            if not q_up.startswith(("WO", "AO", "SC")):
+                await update.message.reply_html(
+                    "⛔ Akses teknisi Provisioning dikunci untuk <b>Assign WO / AO / SC</b> (contoh: <code>WO069272106</code>, <code>AO...</code>, <code>SC...</code>).",
+                    reply_markup=build_cancel_keyboard(),
+                )
+                return OPS_ASK_QUERY
+        elif not q_up.startswith("INC"):
+            await update.message.reply_html(
+                "⛔ Akses teknisi dikunci hanya untuk <b>Assign INC Assurance</b> (contoh: <code>INC55411910</code>).",
+                reply_markup=build_cancel_keyboard(),
+            )
+            return OPS_ASK_QUERY
+    origin = ("prov" if tech_div == "PROVISIONING" else "assur") if tech_only else str(context.user_data.pop("ops_origin", "assur" if q_up.startswith("INC") else "prov"))
 
     status_msg = await update.message.reply_html(
         f"⏳ <b>Mencari order</b> <code>{html.escape(query_text)}</code> di Lensa Ops (ops.tacc.id)..."
@@ -8709,32 +8725,36 @@ async def cmd_assign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not is_tech_allowed(update, config, context.bot_data):
         await deny_access(update)
         return ConversationHandler.END
-    if update.effective_chat:
-        sess_chk = context.bot_data.get("ops_pending", {}).get(update.effective_chat.id) or {}
-        if sess_chk.get("tech_locked"):
-            await query.answer("Filter terkunci ke profil teknisi Anda.", show_alert=True)
-            return ConversationHandler.END
-
     args = context.args or []
     tech_only = not is_admin(update, config, context.bot_data)
+    auto_tech = get_tech_user(update, config) or ({"name": getattr(update.effective_user, "full_name", "") or ""} if update.effective_user else None)
+    tech_div = str((auto_tech or {}).get("division") or "").upper()
     if not args:
         context.user_data.pop("ops_origin", None)
-        await update.message.reply_html(
-            "<b>👷 Assign INC Assurance (Lensa Ops)</b>\n\nSilakan ketik nomor <b>INC</b> (contoh: <code>INC55411910</code>):"
-            if tech_only
-            else "<b>👷 Assign WO Provisioning / INC Assurance (Lensa Ops)</b>\n\n"
-            "Silakan langsung ketik nomor <b>WO</b> atau <b>INC</b> (contoh: <code>WO069272106</code> atau <code>INC55411910</code>):",
-            reply_markup=build_cancel_keyboard(),
-        )
+        if tech_only and tech_div == "PROVISIONING":
+            prompt_txt = "<b>👷 Assign WO / AO / SC (Lensa Ops)</b>\n\nSilakan ketik nomor <b>WO</b>, <b>AO</b>, atau <b>SC</b> (contoh: <code>WO069272106</code>, <code>AO...</code>, <code>SC...</code>):"
+        elif tech_only:
+            prompt_txt = "<b>👷 Assign INC Assurance (Lensa Ops)</b>\n\nSilakan ketik nomor <b>INC</b> (contoh: <code>INC55411910</code>):"
+        else:
+            prompt_txt = (
+                "<b>👷 Assign WO Provisioning / INC Assurance (Lensa Ops)</b>\n\n"
+                "Silakan langsung ketik nomor <b>WO</b> atau <b>INC</b> (contoh: <code>WO069272106</code> atau <code>INC55411910</code>):"
+            )
+        await update.message.reply_html(prompt_txt, reply_markup=build_cancel_keyboard())
         return OPS_ASK_QUERY
 
-    query_text = args[0].strip().upper()
-    if tech_only and not query_text.startswith("INC"):
-        await update.message.reply_html("⛔ Akses teknisi dikunci hanya untuk <b>Assign INC Assurance</b> (contoh: <code>/assign INC55411910</code>).")
-        return ConversationHandler.END
+    raw_q = args[0].strip()
+    q_up = raw_q.upper()
+    query_text = raw_q if q_up.startswith(("AO", "SC")) else q_up
+    if tech_only:
+        if tech_div == "PROVISIONING" and not q_up.startswith(("WO", "AO", "SC")):
+            await update.message.reply_html("⛔ Akses teknisi Provisioning dikunci untuk <b>Assign WO / AO / SC</b> (contoh: <code>/assign WO069272106</code>).")
+            return ConversationHandler.END
+        if tech_div != "PROVISIONING" and not q_up.startswith("INC"):
+            await update.message.reply_html("⛔ Akses teknisi dikunci hanya untuk <b>Assign INC Assurance</b> (contoh: <code>/assign INC55411910</code>).")
+            return ConversationHandler.END
     tech_filter = " ".join(args[1:]).strip()
-    origin = "assur" if (tech_only or query_text.startswith("INC")) else "prov"
-    auto_tech = get_tech_user(update, config) or ({"name": update.effective_user.full_name} if update.effective_user else None)
+    origin = ("prov" if tech_div == "PROVISIONING" else "assur") if tech_only else ("assur" if q_up.startswith("INC") else "prov")
     status_msg = await update.message.reply_html(
         f"⏳ <b>Mencari order</b> <code>{html.escape(query_text)}</code> di Lensa Ops (ops.tacc.id)..."
     )
