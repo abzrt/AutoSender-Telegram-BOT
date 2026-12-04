@@ -4711,7 +4711,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             "sto": pinfo.get("sto") or "",
             "division": pinfo.get("division") or "",
             "username": pinfo.get("username") or "",
-            "approved_at": datetime.now(config.timezone).isoformat(timespec="seconds"),
+            "approved_at": datetime.now(config.tzinfo).isoformat(timespec="seconds"),
         }
         save_tech_users(state_dir, techs)
         try:
@@ -8804,7 +8804,7 @@ async def tech_add_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         "sto": t_sto,
         "division": t_div,
         "username": "",
-        "approved_at": datetime.now(config.timezone).isoformat(timespec="seconds"),
+        "approved_at": datetime.now(config.tzinfo).isoformat(timespec="seconds"),
     }
     save_tech_users(config.schedules_file.parent, techs)
     txt, markup = format_techs_menu(config.schedules_file.parent)
@@ -9030,7 +9030,7 @@ async def tech_reg_div(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         "sto": t_sto,
         "division": div_val,
         "username": uname,
-        "requested_at": datetime.now(config.timezone).isoformat(timespec="seconds"),
+        "requested_at": datetime.now(config.tzinfo).isoformat(timespec="seconds"),
     }
     save_tech_pending(state_dir, pending)
 
