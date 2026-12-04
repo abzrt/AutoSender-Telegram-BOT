@@ -837,7 +837,8 @@ async def track_group_activity(update: Update, context: ContextTypes.DEFAULT_TYP
             if cfg is not None:
                 if cust_nm or wo_key:
                     tech_lbl = resolve_psb_tech_label([chat.title or ""], chat.title or "", "", [str(chat.id)])
-                    record_psb_daily_dispatch(cfg.schedules_file.parent, cfg.tzinfo, tech_lbl, wo_key, cust_nm)
+                    sto_nm = extract_sto_from_caption(post_txt)
+                    record_psb_daily_dispatch(cfg.schedules_file.parent, cfg.tzinfo, tech_lbl, wo_key, cust_nm, sto=sto_nm)
                 if wo_key and getattr(msg, "message_id", None):
                     await replace_previous_wo_messages(
                         context.bot,
@@ -6025,12 +6026,14 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
                     if sent_to and not used_fallback:
                         tech_lbl = resolve_psb_tech_label(matched_titles, leader_name, nama_tim, sent_to)
                         cust_nm = extract_customer_name_from_caption(final_caption)
+                        sto_nm = extract_sto_from_caption(final_caption, card if is_standalone_wfm else None)
                         record_psb_daily_dispatch(
                             application.bot_data["config"].schedules_file.parent,
                             application.bot_data["config"].tzinfo,
                             tech_lbl,
                             wo_key or wonum,
                             cust_nm,
+                            sto=sto_nm,
                         )
 
                     return {
@@ -6313,6 +6316,22 @@ def extract_customer_name_from_caption(caption: str) -> str:
     return ""
 
 
+def extract_sto_from_caption(caption: str, card_info: dict[str, Any] | None = None) -> str:
+    """Ambil kode STO dari card WFM atau baris STO: pada caption dispatch."""
+    if isinstance(card_info, dict):
+        c_sto = str(card_info.get("sto") or "").strip().upper()
+        if c_sto and c_sto != "-":
+            return c_sto
+    for line in (caption or "").splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            if k.strip().upper() in ("STO", "WORK ZONE", "WORKZONE"):
+                val = v.strip().upper()
+                if val and val != "-":
+                    return val
+    return ""
+
+
 def _load_psb_daily_store(state_dir: Path) -> dict[str, dict[str, list[dict[str, str]]]]:
     path = state_dir / "psb_daily_list.json"
     if not path.exists():
@@ -6342,6 +6361,7 @@ def record_psb_daily_dispatch(
     tech_label: str,
     wonum: str,
     customer_name: str,
+    sto: str = "",
     date_key: str | None = None,
 ) -> None:
     """Catat dispatch WO ke list PSB harian per teknisi (anti-duplikat & pindah otomatis jika re-dispatch)."""
@@ -6351,6 +6371,7 @@ def record_psb_daily_dispatch(
     dkey = date_key or now_dt.strftime("%Y-%m-%d")
     wo_clean = (wonum or "").strip().upper()
     cust_clean = (customer_name or wo_clean or "-").strip().upper()
+    sto_clean = (sto or "").strip().upper()
 
     store = _load_psb_daily_store(state_dir)
     day_bucket = store.setdefault(dkey, {})
@@ -6363,8 +6384,19 @@ def record_psb_daily_dispatch(
     tech_entries = day_bucket.setdefault(tech_label, [])
     if not wo_clean and any(str(e.get("customer") or "").upper() == cust_clean for e in tech_entries):
         return
-    tech_entries.append({"wonum": wo_clean, "customer": cust_clean})
+    tech_entries.append({"wonum": wo_clean, "customer": cust_clean, "sto": sto_clean})
     _save_psb_daily_store(state_dir, store)
+
+
+def _psb_entry_matches_sto(tech_name: str, entry: dict[str, Any], active_stos: set[str]) -> bool:
+    if not active_stos or active_stos >= set(AVAILABLE_STOS):
+        return True
+    e_sto = str(entry.get("sto") or "").strip().upper()
+    if e_sto:
+        return e_sto in active_stos
+    if tech_name in PSB_LIST_TECH_ORDER:
+        return bool({"NNK", "SNY"} & active_stos)
+    return bool({"MLN", "TPE"} & active_stos)
 
 
 def reset_psb_daily_list(state_dir: Path, tz: Any, date_key: str | None = None) -> None:
@@ -6376,7 +6408,7 @@ def reset_psb_daily_list(state_dir: Path, tz: Any, date_key: str | None = None) 
 
 
 def format_psb_daily_list(state_dir: Path, tz: Any, date_key: str | None = None) -> str:
-    """Format teks LIST PSB NNK SNY DD/MM/YYYY sesuai template Provisioning."""
+    """Format teks LIST PSB sesuai Filter STO aktif (NNK, SNY, MLN, TPE)."""
     now_dt = datetime.now(tz)
     dkey = date_key or now_dt.strftime("%Y-%m-%d")
     try:
@@ -6384,17 +6416,24 @@ def format_psb_daily_list(state_dir: Path, tz: Any, date_key: str | None = None)
     except ValueError:
         dt_disp = now_dt.strftime("%d/%m/%Y")
 
+    active_list = load_sto_filter(state_dir)
+    active_stos = set(active_list)
     store = _load_psb_daily_store(state_dir)
     day_bucket = store.get(dkey, {})
 
-    ordered_techs = list(PSB_LIST_TECH_ORDER)
+    ordered_techs: list[str] = []
+    if {"NNK", "SNY"} & active_stos:
+        ordered_techs.extend(PSB_LIST_TECH_ORDER)
     for extra in day_bucket.keys():
-        if extra not in ordered_techs and day_bucket.get(extra):
-            ordered_techs.append(extra)
+        if extra not in ordered_techs:
+            entries_ex = [e for e in (day_bucket.get(extra) or []) if _psb_entry_matches_sto(extra, e, active_stos)]
+            if entries_ex:
+                ordered_techs.append(extra)
 
-    blocks: list[str] = [f"LIST PSB NNK SNY {dt_disp}"]
+    sto_hdr = " ".join(active_list) if active_list else "NNK SNY"
+    blocks: list[str] = [f"LIST PSB {sto_hdr} {dt_disp}"]
     for tech in ordered_techs:
-        entries = day_bucket.get(tech, [])
+        entries = [e for e in (day_bucket.get(tech) or []) if _psb_entry_matches_sto(tech, e, active_stos)]
         slots = max(2, len(entries))
         lines = [tech]
         for idx in range(slots):
@@ -6513,14 +6552,26 @@ def sync_checklist_orders(
     """Sinkronkan order masuk hari ini dari PSB / Assurance closing ke daftar checklist."""
     div = _normalize_checklist_division(division)
     dkey = date_key or datetime.now(tz).strftime("%Y-%m-%d")
+    active_stos = set(load_sto_filter(state_dir))
     if div == "provisioning":
         psb_store = _load_psb_daily_store(state_dir)
         for tech_name, entries in psb_store.get(dkey, {}).items():
             for ent in entries or []:
+                if not _psb_entry_matches_sto(tech_name, ent, active_stos):
+                    continue
                 oid = str(ent.get("wonum") or "").strip()
                 cust = str(ent.get("customer") or "").strip()
                 if oid or cust:
-                    record_checklist_order(state_dir, tz, div, oid or cust, customer=cust, tech=tech_name, date_key=dkey)
+                    record_checklist_order(
+                        state_dir,
+                        tz,
+                        div,
+                        oid or cust,
+                        customer=cust,
+                        tech=tech_name,
+                        area=str(ent.get("sto") or ""),
+                        date_key=dkey,
+                    )
     elif div == "assurance":
         cache = _load_assurance_closing_cache(state_dir, dkey)
         if cache:
@@ -6547,7 +6598,19 @@ def sync_checklist_orders(
                         date_key=dkey,
                     )
     store = _load_checklist_store(state_dir)
-    return list(store.get(dkey, {}).get(div, []))
+    raw_items = list(store.get(dkey, {}).get(div, []))
+    if active_stos >= set(AVAILABLE_STOS):
+        return raw_items
+    filtered_items: list[dict[str, Any]] = []
+    for raw_idx, it in enumerate(raw_items):
+        hay = f"{it.get('area') or ''} {it.get('tech') or ''}".upper()
+        matched_stos = {s for s in AVAILABLE_STOS if s in hay}
+        if matched_stos and not (matched_stos & active_stos):
+            continue
+        if div == "provisioning" and not matched_stos and str(it.get("tech") or "") not in PSB_LIST_TECH_ORDER and not ({"MLN", "TPE"} & active_stos):
+            continue
+        filtered_items.append({**it, "_store_idx": raw_idx})
+    return filtered_items
 
 
 def toggle_checklist_option(
@@ -6627,11 +6690,12 @@ def render_checklist_list_view(
                 prefix = "✅ " if dp_ok else ""
                 lines.append(f"  {prefix}<b>{idx + 1}. {html.escape(oid)}</b>{html.escape(extra)}\n     {flags}")
                 all_done = all(bool(it.get(k)) for k, _ in opts)
+                real_idx = int(it.get("_store_idx", idx))
                 buttons.append(
                     [
                         InlineKeyboardButton(
                             f"{idx + 1}. {oid[:22]} {'✅' if all_done else ('⚡' if dp_ok else '🚀')}",
-                            callback_data=f"chk:ltog:{div}:{page}:{idx}:all",
+                            callback_data=f"chk:ltog:{div}:{page}:{real_idx}:all",
                         )
                     ]
                 )
@@ -6639,7 +6703,7 @@ def render_checklist_list_view(
                     [
                         InlineKeyboardButton(
                             f"{'✅' if it.get(k) else ('⬜' if k == 'done_progress' else off_icon)} {lbl}",
-                            callback_data=f"chk:ltog:{div}:{page}:{idx}:{k}",
+                            callback_data=f"chk:ltog:{div}:{page}:{real_idx}:{k}",
                         )
                         for k, lbl in opts
                     ]
@@ -6821,7 +6885,8 @@ async def sync_psb_list_from_channels(
                 wo_key = extract_wo_key("", txt)
                 if not cust_nm and not wo_key:
                     continue
-                record_psb_daily_dispatch(state_dir, tz, tech_lbl, wo_key, cust_nm, date_key=dkey)
+                sto_nm = extract_sto_from_caption(txt)
+                record_psb_daily_dispatch(state_dir, tz, tech_lbl, wo_key, cust_nm, sto=sto_nm, date_key=dkey)
                 synced += 1
     except Exception as exc:
         logger.warning("Sync PSB Telethon error: %s", exc)
@@ -7343,12 +7408,14 @@ async def cmd_wo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
                     )
                     tech_lbl = resolve_psb_tech_label(sent_titles, tech_query, tech_query, [c for c, _ in matched])
                     cust_nm = extract_customer_name_from_caption(caption)
+                    sto_nm = extract_sto_from_caption(caption, card)
                     record_psb_daily_dispatch(
                         config.schedules_file.parent,
                         config.tzinfo,
                         tech_lbl,
                         resolved_wo,
                         cust_nm,
+                        sto=sto_nm,
                     )
                     await status_msg.edit_text(
                         f"✅ SS HD <b>{html.escape(resolved_wo)}</b> berhasil dikirim ke channel: <b>{html.escape(', '.join(sent_titles))}</b>!",
@@ -7574,7 +7641,7 @@ AVAILABLE_STOS: tuple[str, ...] = ("NNK", "SNY", "MLN", "TPE")
 def load_sto_filter(state_dir: Path) -> list[str]:
     path = state_dir / "sto_filter.json"
     if not path.exists():
-        return list(AVAILABLE_STOS)
+        return ["NNK", "SNY"]
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(loaded, list):
@@ -7583,7 +7650,7 @@ def load_sto_filter(state_dir: Path) -> list[str]:
                 return cleaned
     except Exception:
         pass
-    return list(AVAILABLE_STOS)
+    return ["NNK", "SNY"]
 
 
 def save_sto_filter(state_dir: Path, stos: list[str]) -> list[str]:
