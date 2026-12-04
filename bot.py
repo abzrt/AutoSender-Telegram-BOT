@@ -5056,6 +5056,9 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                         InlineKeyboardButton("📆 Bulan Ini", callback_data="prov:rekap_xlsx:month"),
                     ],
                     [
+                        InlineKeyboardButton("📆 Bulan Lalu", callback_data="prov:rekap_xlsx:prev_month"),
+                    ],
+                    [
                         InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
                         InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
                     ],
@@ -7139,7 +7142,7 @@ async def cmd_rekappsb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await deny_access(update)
         return
     arg = (context.args[0].strip().lower() if context.args else "today")
-    if arg not in ("today", "yesterday", "7d", "month"):
+    if arg not in ("today", "yesterday", "7d", "month", "prev_month") and not re.fullmatch(r"\d{4}-\d{2}", arg):
         arg = "today"
     status_msg = await update.message.reply_html(
         "⏳ <b>Mengambil data dari grup PT SATU &amp; SONIC...</b>\n"

@@ -436,6 +436,18 @@ async def fetch_and_build_provi_rekap(
         end_dt = now_dt + timedelta(seconds=1)
         period_lbl = f"{MONTH_NAMES_ID.get(now_dt.month, now_dt.strftime('%B'))} {now_dt.year}"
         fn_tag = now_dt.strftime("%Y%m")
+    elif range_mode == "prev_month" or re.fullmatch(r"\d{4}-\d{2}", str(range_mode or "").strip()):
+        if range_mode == "prev_month":
+            first_this = today_start.replace(day=1)
+            prev_last = first_this - timedelta(days=1)
+            target_y, target_m = prev_last.year, prev_last.month
+        else:
+            y_s, m_s = str(range_mode).strip().split("-", 1)
+            target_y, target_m = int(y_s), int(m_s)
+        start_dt = today_start.replace(year=target_y, month=target_m, day=1)
+        end_dt = (start_dt + timedelta(days=32)).replace(day=1)
+        period_lbl = f"{MONTH_NAMES_ID.get(target_m, start_dt.strftime('%B'))} {target_y}"
+        fn_tag = f"{target_y}{target_m:02d}"
     else:
         start_dt = today_start
         end_dt = now_dt + timedelta(seconds=1)
@@ -463,7 +475,8 @@ async def fetch_and_build_provi_rekap(
                 return "-"
             ent = await client.get_entity(chat_id)
             title = str(getattr(ent, "title", "") or chat_id)
-            msg_limit = 600 if range_mode == "month" else (300 if range_mode == "7d" else 150)
+            is_monthly = range_mode in ("month", "prev_month") or bool(re.fullmatch(r"\d{4}-\d{2}", str(range_mode or "").strip()))
+            msg_limit = 2500 if is_monthly else (300 if range_mode == "7d" else 150)
             async for msg in client.iter_messages(chat_id, limit=msg_limit):
                 mdt = getattr(msg, "date", None)
                 txt = getattr(msg, "message", "") or ""
