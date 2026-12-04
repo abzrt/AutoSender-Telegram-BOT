@@ -6941,6 +6941,69 @@ def _save_assurance_closing_cache(state_dir: Path | None, dkey: str, rep: dict[s
         logger.warning("Gagal menyimpan assurance_closing_cache.json: %s", exc)
 
 
+def _overlay_checklist_on_closing_report(state_dir: Path | None, dkey: str, rep: dict[str, Any]) -> dict[str, Any]:
+    """Tempelkan status Checklist Hasil Pekerjaan (Done Progress, Tech Closed, SCC) ke Laporan Closing Assurance."""
+    if state_dir is None:
+        return rep
+    store = _load_checklist_store(state_dir)
+    chk_items = store.get(dkey, {}).get("assurance", [])
+    by_inc: dict[str, dict[str, Any]] = {
+        str(it.get("order_id") or "").strip().upper(): it
+        for it in chk_items
+        if isinstance(it, dict) and it.get("order_id")
+    }
+
+    def _fmt_flags(inc_id: str) -> str:
+        it = by_inc.get(inc_id, {})
+        dp_ok = bool(it.get("done_progress"))
+        off_icon = "❌" if dp_ok else "⬜"
+        return " ".join(f"[{'✅' if it.get(k) else off_icon} {lbl}]" for k, lbl in CHECKLIST_OPTIONS)
+
+    detail_src = str(rep.get("detail_text") or "")
+    detail_out: list[str] = []
+    inc_ids: list[str] = []
+    for line in detail_src.splitlines():
+        detail_out.append(line)
+        m = re.search(r"\b(INC\d{5,})\b", line.upper())
+        if m:
+            inc_id = m.group(1).upper()
+            inc_ids.append(inc_id)
+            detail_out.append(f"     {_fmt_flags(inc_id)}")
+
+    unique_incs = list(dict.fromkeys(inc_ids))
+    total_chk = len(unique_incs) if unique_incs else int(rep.get("total_closed") or 0)
+    dp_done = sum(1 for inc_id in unique_incs if bool(by_inc.get(inc_id, {}).get("done_progress")))
+    full_done = sum(
+        1
+        for inc_id in unique_incs
+        if all(bool(by_inc.get(inc_id, {}).get(k)) for k, _ in CHECKLIST_OPTIONS)
+    )
+    chk_summary_line = f"Checklist: Done Progress {dp_done}/{total_chk} | Lengkap (3/3): {full_done}"
+
+    summary_src = str(rep.get("summary_text") or "")
+    summary_out: list[str] = []
+    for line in summary_src.splitlines():
+        summary_out.append(line)
+        if line.startswith("TOTAL CLOSED HARI INI"):
+            summary_out.append(chk_summary_line)
+
+    detail_final_lines: list[str] = []
+    for line in detail_out:
+        detail_final_lines.append(line)
+        if line.startswith("TOTAL CLOSED HARI INI"):
+            detail_final_lines.append(chk_summary_line)
+
+    new_summary = "\n".join(summary_out) if summary_out else summary_src
+    new_detail = "\n".join(detail_final_lines) if detail_final_lines else detail_src
+    is_detail = str(rep.get("text") or "") == detail_src
+    return {
+        **rep,
+        "summary_text": new_summary,
+        "detail_text": new_detail,
+        "text": new_detail if is_detail else new_summary,
+    }
+
+
 async def fetch_assurance_closing_report(
     tz: Any,
     detail: bool = False,
@@ -6956,7 +7019,7 @@ async def fetch_assurance_closing_report(
     if not force_refresh:
         cached = _load_assurance_closing_cache(state_dir, dkey)
         if cached:
-            return {
+            rep_cached = {
                 "text": cached["detail_text"] if detail else cached["summary_text"],
                 "summary_text": cached["summary_text"],
                 "detail_text": cached["detail_text"],
@@ -6964,6 +7027,7 @@ async def fetch_assurance_closing_report(
                 "areas_found": cached["areas_found"],
                 "fingerprint": cached.get("fingerprint", ""),
             }
+            return _overlay_checklist_on_closing_report(state_dir, dkey, rep_cached)
 
     api_id_raw = os.getenv("TG_API_ID", "").strip()
     api_hash = os.getenv("TG_API_HASH", "").strip()
@@ -7111,7 +7175,7 @@ async def fetch_assurance_closing_report(
         "fingerprint": fp,
     }
     _save_assurance_closing_cache(state_dir, dkey, result)
-    return result
+    return _overlay_checklist_on_closing_report(state_dir, dkey, result)
 
 
 async def cmd_listclosing(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
