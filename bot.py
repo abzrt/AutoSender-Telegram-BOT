@@ -820,17 +820,26 @@ async def track_group_activity(update: Update, context: ContextTypes.DEFAULT_TYP
 
     remember_group(context.bot_data, chat.id, chat.title or f"Grup {chat.id}", chat.type)
 
-    # Auto-catat ke List PSB harian jika ada kiriman order (termasuk manual/forward) di channel teknisi
+    # Auto-catat ke List PSB harian & aktifkan anti-spam jika ada kiriman order (termasuk manual/forward) di channel teknisi
     if chat.type == "channel" and msg and str(chat.id) in ADING_TECH_CHANNELS.values():
         post_txt = (msg.caption or msg.text or "").strip()
         if post_txt:
             cust_nm = extract_customer_name_from_caption(post_txt)
-            wo_key = extract_wo_key("", post_txt)
-            if cust_nm or wo_key:
-                cfg: BotConfig | None = context.bot_data.get("config")
-                if cfg is not None:
+            wo_keys = extract_wo_keys("", post_txt)
+            wo_key = wo_keys[0] if wo_keys else ""
+            cfg: BotConfig | None = context.bot_data.get("config")
+            if cfg is not None:
+                if cust_nm or wo_key:
                     tech_lbl = resolve_psb_tech_label([chat.title or ""], chat.title or "", "", [str(chat.id)])
                     record_psb_daily_dispatch(cfg.schedules_file.parent, cfg.tzinfo, tech_lbl, wo_key, cust_nm)
+                if wo_key and getattr(msg, "message_id", None):
+                    await replace_previous_wo_messages(
+                        context.bot,
+                        cfg.schedules_file.parent,
+                        wo_key,
+                        [{"chat_id": chat.id, "message_id": msg.message_id}],
+                        extra_keys=wo_keys[1:],
+                    )
 
     # Pasif perbarui @username jika pengirim sudah tersimpan di Kelola Target (tanpa menambah user baru)
     user = update.effective_user
@@ -5514,11 +5523,24 @@ def extract_wo_keys(
     primary = extract_wo_key(wonum, caption)
     if primary:
         keys.append(primary)
-    for pat in (r"\bWO\d{5,}\b", r"(?<![A-Z0-9])(AO[A-Z0-9]{6,})"):
+    for pat in (
+        r"\bWO\d{5,}\b",
+        r"(?<![A-Z0-9])(AO[A-Z0-9]{6,})",
+        r"(?<![A-Z0-9])(MYDB-[A-Z0-9-]+)",
+        r"\bSC\d{6,}\b",
+    ):
         for m in re.findall(pat, combined):
             k = m.strip().upper()
             if k and k not in keys:
                 keys.append(k)
+    for line in (caption or "").splitlines():
+        if ":" not in line:
+            continue
+        lbl, val = line.split(":", 1)
+        if lbl.strip().upper() in ("NO SC", "SC", "SC ORDER NO", "WONUM", "NO WO"):
+            clean_val = val.strip().upper()
+            if clean_val and clean_val != "-" and len(clean_val) >= 5 and clean_val not in keys:
+                keys.append(clean_val)
     clean_raw = (wonum or "").strip().upper()
     if clean_raw and clean_raw not in keys:
         keys.append(clean_raw)
@@ -5669,9 +5691,9 @@ async def replace_previous_wo_messages(
             data[k] = normalized_new
         if seen_prev or deleted:
             logger.info("[ANTI-SPAM] keys=%s prev=%d deleted=%d", all_keys, len(seen_prev), deleted)
-        # Batasi maksimal 500 entri terakhir agar file tetap ringan
-        if len(data) > 500:
-            keys_to_drop = list(data.keys())[:-500]
+        # Batasi maksimal 5000 entri terakhir agar anti-spam tetap aktif lintas hari dan jam
+        if len(data) > 5000:
+            keys_to_drop = list(data.keys())[:-5000]
             for k in keys_to_drop:
                 data.pop(k, None)
         try:
