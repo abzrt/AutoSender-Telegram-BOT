@@ -394,13 +394,22 @@ def build_provi_rekap_xlsx(rows: list[dict[str, Any]], period_title: str = "") -
     return buf.getvalue()
 
 
-def _match_dialog_id(dialogs: list[Any], env_val: str, keywords: tuple[str, ...]) -> int | None:
+def _match_dialog_id(
+    dialogs: list[Any],
+    env_val: str,
+    keywords: tuple[str, ...],
+    *,
+    exclude: tuple[str, ...] = (),
+) -> int | None:
     if env_val.strip().lstrip("-").isdigit():
         return int(env_val.strip())
-    for d in dialogs:
-        title = str(getattr(d, "name", "") or getattr(d, "title", "") or "").upper()
-        if any(kw in title for kw in keywords):
-            return int(d.id)
+    for kw in keywords:
+        for d in dialogs:
+            title = str(getattr(d, "name", "") or getattr(d, "title", "") or "").upper()
+            if exclude and any(ex in title for ex in exclude):
+                continue
+            if kw in title:
+                return int(d.id)
     return None
 
 
@@ -465,10 +474,19 @@ async def fetch_and_build_provi_rekap(
         if not await client.is_user_authorized():
             raise RuntimeError("Sesi Telethon belum terotorisasi.")
         dialogs = await client.get_dialogs(limit=150)
-        pt1_id = _match_dialog_id(dialogs, os.getenv("PROVI_PT1_GROUP", ""), ("PT SATU", "PT1", "PT. SATU"))
-        sonic_id = _match_dialog_id(dialogs, os.getenv("PROVI_SONIC_GROUP", ""), ("SONIC",))
+        pt1_id = _match_dialog_id(
+            dialogs,
+            os.getenv("PROVI_PT1_GROUP", ""),
+            ("TEAM PT 1 NUNUKAN", "TEAM PT.1 NUNUKAN", "PT 1 NUNUKAN", "PT SATU", "PT1"),
+            exclude=("SONIC",),
+        )
+        sonic_id = _match_dialog_id(
+            dialogs,
+            os.getenv("PROVI_SONIC_GROUP", ""),
+            ("SONIC PT.1 NUNUKAN", "SONIC PT 1 NUNUKAN", "SONIC PT.1", "SONIC PT 1", "SONIC"),
+        )
         if pt1_id is None and sonic_id is None:
-            raise RuntimeError("Grup PT SATU maupun SONIC tidak ditemukan di daftar grup Telethon.")
+            raise RuntimeError("Grup TEAM PT 1 NUNUKAN maupun SONIC PT.1 NUNUKAN tidak ditemukan di daftar grup Telethon.")
 
         async def _collect(chat_id: int | None, is_pt1: bool) -> str:
             if chat_id is None:
