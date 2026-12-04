@@ -11,6 +11,6 @@ COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
 # Salin kode bot, WFM standalone worker, Lensa ONT worker, Lensa Ops Assign worker & jadwal awal
-COPY bot.py config.py wfm_worker.py lensa_worker.py ops_worker.py schedules.json ./
+COPY bot.py config.py wfm_worker.py lensa_worker.py ops_worker.py provi_rekap.py schedules.json ./
 
 CMD ["python", "bot.py"]
