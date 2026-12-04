@@ -1,0 +1,105 @@
+from datetime import datetime
+import io
+from zoneinfo import ZoneInfo
+
+from openpyxl import load_workbook
+
+from provi_rekap import (
+    PSB_PROVI_HEADERS,
+    REKAP_PSB_HEADERS,
+    build_provi_rekap_xlsx,
+    merge_pt1_and_sonic,
+    parse_pt_satu_message,
+    parse_sonic_valins_message,
+)
+
+PT1_SAMPLE = """📬 TASK ASSIGNED BARU 📬
+   ◾ AO/SC | WO: AOi4261031033657382d2e920 | WO067574152
+   ◾ Teknisi: ANJELO (16060723)
+   ◾ Nama Pelanggan: WIDYA KASIH PERTIWI
+   ◾ Id Pelanggan : 161502308019
+   ◾ ODP: ODP-NNK-FX/048
+   ◾ Package: 100 Mbps Internet
+   ◾ Alamat: Jalan Ujang dewa gang damai Jalan Ujang Dewa Kabupaten Nunukan 77482
+   ◾ No HP: 628135586031
+   🗓️ Booking Date: -
+   📆 Status Booking: -
+   Koordinat: 4.079402, 117.705372
+   📝 Catatan: -
+   🕵️ Assigned By: AHMAD PAIDI"""
+
+SONIC_SAMPLE = """Valins ID: 36431237
+Teknisi: ? - ? (?)
+Time: 2026-11-02 09:34:39
+Type Valins: valins apk
+Summary ODP: ODP-NNK-FX/048
+Panel: PANEL01
+IP OLT: 172.20.163.21
+Slot: 1
+Port: 3
+
+port_odp|onu_id|onu_sn|sip1|sip2|no_hsi|sid|onu_rx_before|onu_rx_affter
+1|NONE||
+8|BT||
+
+ODP Power Checking: 
+ONU SN: 48575443296998BB
+ONU RX LEVEL: -22.68
+
+QR-Code ODP
+T2X0I7XF81NX
+QR-Code Dropcore
+1. 
+8. T2X0I7XF81NX
+9. 
+
+-----------------------------
+STATUS  | <1 | <3 | <6 | >=6 """
+
+
+def test_parse_merge_and_export_provi_rekap_xlsx() -> None:
+    tz = ZoneInfo("Asia/Makassar")
+    pt_dt = datetime(2026, 11, 2, 8, 0, tzinfo=tz)
+    sonic_dt = datetime(2026, 11, 2, 9, 35, tzinfo=tz)
+
+    pt = parse_pt_satu_message(PT1_SAMPLE, pt_dt)
+    assert pt is not None
+    assert pt["wonum"] == "WO067574152"
+    assert pt["no_order"] == "AOi4261031033657382d2e920"
+    assert pt["nama_teknisi"] == "ANJELO"
+    assert pt["nik"] == "16060723"
+    assert pt["sto"] == "NNK"
+    assert pt["no_internet"] == "161502308019"
+
+    sonic = parse_sonic_valins_message(SONIC_SAMPLE, sonic_dt)
+    assert sonic is not None
+    assert sonic["odp"] == "ODP-NNK-FX/048"
+    assert sonic["onu_sn"] == "48575443296998BB"
+    assert sonic["qr_odp"] == "T2X0I7XF81NX"
+    assert sonic["dropcore_by_port"]["8"] == "T2X0I7XF81NX"
+
+    merged = merge_pt1_and_sonic([pt], [sonic])
+    assert len(merged) == 1
+    row = merged[0]
+    assert row["onu_sn"] == "48575443296998BB"
+    assert row["qr_odp"] == "T2X0I7XF81NX"
+    assert row["qr_pelanggan"] == "T2X0I7XF81NX"
+    assert row["tanggal_pi"] == "02/11/2026"
+    assert row["status"] == "VALINS"
+
+    xlsx_bytes = build_provi_rekap_xlsx(merged, period_title="November 2026")
+    wb = load_workbook(io.BytesIO(xlsx_bytes))
+    assert wb.sheetnames == ["PSB PROVI", "REKAP PSB"]
+
+    ws = wb["PSB PROVI"]
+    headers = [ws.cell(row=2, column=i).value for i in range(1, len(PSB_PROVI_HEADERS) + 1)]
+    assert headers == PSB_PROVI_HEADERS
+    assert ws.cell(row=3, column=6).value == "WO067574152"
+    assert ws.cell(row=3, column=11).value == "48575443296998BB"
+    assert ws.cell(row=3, column=17).value == "T2X0I7XF81NX"
+
+    ws_r = wb["REKAP PSB"]
+    r_headers = [ws_r.cell(row=1, column=i).value for i in range(1, len(REKAP_PSB_HEADERS) + 1)]
+    assert r_headers == REKAP_PSB_HEADERS
+    assert ws_r.cell(row=2, column=1).value == "ANJELO"
+    assert ws_r.cell(row=2, column=5).value == 1

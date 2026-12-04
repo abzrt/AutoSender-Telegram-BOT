@@ -79,6 +79,7 @@ from config import (
 )
 from lensa_worker import LensaOntWorker, format_ont_report_html, normalize_internet_number
 from ops_worker import OpsAssignWorker, format_ops_order_summary_html
+from provi_rekap import fetch_and_build_provi_rekap
 from wfm_worker import WfmFlowWorker, build_flow_summary_caption, unmask_caption_with_flow_data
 
 logging.basicConfig(
@@ -265,7 +266,10 @@ def build_provisioning_menu_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("🔍 Cek Status Order (WO/AO/SC)", callback_data="ops:status:prov")],
             [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:provisioning:0")],
             [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
-            [InlineKeyboardButton("📋 List PSB Hari Ini", callback_data="prov:psblist")],
+            [
+                InlineKeyboardButton("📋 List PSB Hari Ini", callback_data="prov:psblist"),
+                InlineKeyboardButton("📊 Rekap PSB (Excel)", callback_data="prov:rekap_xlsx"),
+            ],
             [
                 InlineKeyboardButton("🖥️ Status WFM & Channel", callback_data="prov:wfmstatus"),
                 InlineKeyboardButton("📡 Tes 7 Channel", callback_data="prov:testchannels"),
@@ -5034,6 +5038,44 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise
         return
 
+    if data == "prov:rekap_xlsx":
+        await query.edit_message_text(
+            "<b>📊 Rekap Lengkap Provisioning (PSB PROVI)</b>\n\n"
+            "Mengambil data dari grup <b>PT SATU</b> &amp; <b>SONIC</b> lalu membuat file Excel (<code>.xlsx</code>) "
+            "sesuai format tab <b>PSB PROVI</b> &amp; <b>REKAP PSB</b>.\n\n"
+            "Pilih rentang waktu rekap:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("📅 Hari Ini", callback_data="prov:rekap_xlsx:today"),
+                        InlineKeyboardButton("⏮️ Kemarin", callback_data="prov:rekap_xlsx:yesterday"),
+                    ],
+                    [
+                        InlineKeyboardButton("🗓️ 7 Hari Terakhir", callback_data="prov:rekap_xlsx:7d"),
+                        InlineKeyboardButton("📆 Bulan Ini", callback_data="prov:rekap_xlsx:month"),
+                    ],
+                    [
+                        InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
+                        InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                    ],
+                ]
+            ),
+        )
+        return
+
+    if data.startswith("prov:rekap_xlsx:"):
+        range_mode = data.split(":", 2)[2].strip() or "today"
+        chat = update.effective_chat
+        if chat:
+            await query.edit_message_text(
+                "⏳ <b>Mengambil data dari grup PT SATU &amp; SONIC...</b>\n"
+                "Mohon tunggu sebentar, file Excel sedang dibuat.",
+                parse_mode="HTML",
+            )
+            _spawn_provi_rekap_task(context, chat.id, query.message, range_mode)
+        return
+
     if data.startswith("chk:list:"):
         parts = data.split(":")
         division = parts[2] if len(parts) > 2 else "provisioning"
@@ -7023,6 +7065,87 @@ async def cmd_listpsb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             ]
         ),
     )
+
+
+def _spawn_provi_rekap_task(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    status_msg: Any,
+    range_mode: str = "today",
+) -> None:
+    """Ambil data PT SATU & SONIC di background lalu kirim file .xlsx PSB PROVI."""
+    config: BotConfig = context.bot_data["config"]
+
+    async def _run() -> None:
+        try:
+            xlsx_bytes, filename, stats = await fetch_and_build_provi_rekap(
+                config.schedules_file.parent,
+                config.tzinfo,
+                range_mode=range_mode,
+            )
+            caption = (
+                f"📊 <b>Rekap Provisioning — {html.escape(str(stats.get('period') or ''))}</b>\n"
+                f"• Total Order: <b>{stats.get('total', 0)}</b>\n"
+                f"• PT SATU (<code>{html.escape(str(stats.get('pt1_title') or '-'))}</code>): {stats.get('pt1_count', 0)} pesan\n"
+                f"• SONIC (<code>{html.escape(str(stats.get('sonic_title') or '-'))}</code>): {stats.get('sonic_count', 0)} pesan\n\n"
+                "<i>File siap di-import ke tab PSB PROVI Google Sheets.</i>"
+            )
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=io.BytesIO(xlsx_bytes),
+                filename=filename,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
+                            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                        ]
+                    ]
+                ),
+            )
+            try:
+                await status_msg.delete()
+            except TelegramError:
+                pass
+        except Exception as exc:
+            err_html = f"❌ <b>Gagal membuat Rekap PSB (Excel):</b>\n<code>{html.escape(str(exc))}</code>"
+            try:
+                await status_msg.edit_text(
+                    err_html,
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("🔄 Coba Lagi", callback_data="prov:rekap_xlsx"),
+                                InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
+                            ]
+                        ]
+                    ),
+                )
+            except TelegramError:
+                await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
+
+    asyncio.create_task(_run())
+
+
+async def cmd_rekappsb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Buat & kirim rekap Provisioning (.xlsx) dari grup PT SATU & SONIC: /rekappsb [today|yesterday|7d|month]."""
+    if not update.message or not update.effective_chat:
+        return
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return
+    arg = (context.args[0].strip().lower() if context.args else "today")
+    if arg not in ("today", "yesterday", "7d", "month"):
+        arg = "today"
+    status_msg = await update.message.reply_html(
+        "⏳ <b>Mengambil data dari grup PT SATU &amp; SONIC...</b>\n"
+        "Mohon tunggu sebentar, file Excel sedang dibuat."
+    )
+    _spawn_provi_rekap_task(context, update.effective_chat.id, status_msg, arg)
 
 
 # ==================== LIST CLOSING TIKET ASSURANCE ====================
@@ -9145,6 +9268,7 @@ async def post_init(application: Application) -> None:
         BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
         BotCommand("ukuront", "Ukur ONT via I-Booster (Lensa)"),
         BotCommand("listpsb", "Lihat List PSB Harian Provisioning"),
+        BotCommand("rekappsb", "Rekap lengkap Provisioning (Excel .xlsx)"),
         BotCommand("listclosing", "Lihat List Closing Tiket Assurance"),
         BotCommand("targets", "Kelola ID Grup/User/Channel"),
         BotCommand("presets", "Kelola preset tim/shift tag"),
@@ -9431,6 +9555,7 @@ def main() -> None:
     application.add_handler(CommandHandler("otp", cmd_otp))
     application.add_handler(CommandHandler("otpops", cmd_otpops))
     application.add_handler(CommandHandler("listpsb", cmd_listpsb))
+    application.add_handler(CommandHandler("rekappsb", cmd_rekappsb))
     application.add_handler(CommandHandler("listclosing", cmd_listclosing))
     application.add_handler(CommandHandler("sto", cmd_sto))
     application.add_handler(CommandHandler("checklist", cmd_checklist))

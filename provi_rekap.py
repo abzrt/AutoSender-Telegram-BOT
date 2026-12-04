@@ -1,0 +1,509 @@
+"""Rekap lengkap Provisioning (PSB PROVI & REKAP PSB) dari grup Telegram PT SATU & SONIC."""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import re
+from datetime import datetime, timedelta, timezone as dt_timezone
+from pathlib import Path
+from typing import Any
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+
+logger = logging.getLogger("telegram-autosender")
+
+PSB_PROVI_HEADERS = [
+    "Tanggal",
+    "NIK",
+    "Nama Teknisi",
+    "Type Order",
+    "No.Order",
+    "WONUM",
+    "Tanggal PI",
+    "Nama Costumer",
+    "ALAMAT INSTALASI",
+    "No.Internet",
+    "onu sn",
+    "PAKET",
+    "CP Pelanggan",
+    "STO",
+    "Status",
+    "QR PELANGGAN",
+    "QR ODP",
+]
+
+REKAP_PSB_HEADERS = ["NAMA", "CREATE/HSI/MIGRATE", "MODIFY", "ORBIT", "TOTAL"]
+
+MONTH_NAMES_ID = {
+    1: "Januari",
+    2: "Februari",
+    3: "Maret",
+    4: "April",
+    5: "Mei",
+    6: "Juni",
+    7: "Juli",
+    8: "Agustus",
+    9: "September",
+    10: "Oktober",
+    11: "November",
+    12: "Desember",
+}
+
+
+def _clean_dash(val: str) -> str:
+    s = str(val or "").strip()
+    return "" if s in ("-", "—", "N/A", "null", "None") else s
+
+
+def infer_type_order(no_order: str, package: str = "", raw_text: str = "") -> str:
+    up_ord = str(no_order or "").strip().upper()
+    up_pkg = str(package or "").strip().upper()
+    up_txt = str(raw_text or "").upper()
+    if "ORBIT" in up_pkg or "ORBIT" in up_txt:
+        return "ORBIT"
+    if up_ord.startswith("MO") or "MODIFY" in up_txt:
+        return "MODIFY"
+    if up_ord.startswith("PDA") or "PDA" in up_txt:
+        return "PDA"
+    if "MIGRATE" in up_txt or "MIGRASI" in up_txt:
+        return "MIGRATE"
+    if up_ord.startswith(("AO", "SC")):
+        return "CREATE"
+    return "CREATE"
+
+
+def extract_sto_from_odp(odp: str) -> str:
+    m = re.search(r"\bODP-([A-Z]{2,4})-", str(odp or "").upper())
+    return m.group(1) if m else ""
+
+
+def parse_pt_satu_message(text: str, msg_dt: datetime | None = None) -> dict[str, Any] | None:
+    """Parse pesan TASK ASSIGNED BARU dari grup PT SATU."""
+    raw = str(text or "")
+    if not raw.strip():
+        return None
+    if "TASK ASSIGNED" not in raw.upper() and "AO/SC" not in raw.upper() and not re.search(r"\bWO\d{5,}\b", raw, re.I):
+        return None
+
+    def _field(pattern: str) -> str:
+        m = re.search(pattern, raw, re.IGNORECASE | re.MULTILINE)
+        return m.group(1).strip() if m else ""
+
+    ao_wo_line = _field(r"AO/SC\s*\|\s*WO\s*:\s*([^\r\n]+)")
+    no_order = ""
+    wonum = ""
+    if ao_wo_line:
+        parts = [p.strip() for p in ao_wo_line.split("|") if p.strip()]
+        for p in parts:
+            if re.fullmatch(r"WO\d{5,}", p, re.IGNORECASE) and not wonum:
+                wonum = p.upper()
+            elif not no_order:
+                no_order = p
+    if not wonum:
+        wm = re.search(r"\b(WO\d{5,})\b", raw, re.IGNORECASE)
+        if wm:
+            wonum = wm.group(1).upper()
+    if not no_order:
+        om = re.search(r"\b(AO[A-Za-z0-9]+|SC\d+|MO\d+)\b", raw)
+        if om:
+            no_order = om.group(1)
+
+    tech_raw = _field(r"Teknisi\s*:\s*([^\r\n]+)")
+    nama_teknisi = tech_raw
+    nik = ""
+    tm = re.match(r"^(.*?)\s*\((\d{4,})\)\s*$", tech_raw)
+    if tm:
+        nama_teknisi = tm.group(1).strip()
+        nik = tm.group(2).strip()
+
+    nama_cust = _field(r"Nama\s+Pelanggan\s*:\s*([^\r\n]+)")
+    no_inet = _clean_dash(_field(r"Id\s+Pelanggan\s*:\s*([^\r\n]+)"))
+    odp = _clean_dash(_field(r"ODP\s*:\s*([^\r\n]+)")).upper()
+    paket = _clean_dash(_field(r"Package\s*:\s*([^\r\n]+)"))
+    alamat = _clean_dash(_field(r"Alamat\s*:\s*([^\r\n]+)"))
+    cp = _clean_dash(_field(r"No\s*HP\s*:\s*([^\r\n]+)"))
+    booking_date = _clean_dash(_field(r"Booking\s+Date\s*:\s*([^\r\n]+)"))
+    status_booking = _clean_dash(_field(r"Status\s+Booking\s*:\s*([^\r\n]+)"))
+
+    if not (wonum or no_order or nama_cust):
+        return None
+
+    sto = extract_sto_from_odp(odp)
+    if not sto:
+        sm = re.search(r"\b(NNK|SNY|MLN|TPE)\b", raw.upper())
+        sto = sm.group(1) if sm else ""
+
+    tanggal_str = msg_dt.strftime("%d/%m/%Y") if msg_dt else ""
+    type_order = infer_type_order(no_order, paket, raw)
+
+    return {
+        "tanggal": tanggal_str,
+        "nik": nik,
+        "nama_teknisi": nama_teknisi.upper() if nama_teknisi else "",
+        "type_order": type_order,
+        "no_order": no_order,
+        "wonum": wonum,
+        "tanggal_pi": booking_date,
+        "nama_costumer": nama_cust,
+        "alamat_instalasi": alamat,
+        "no_internet": no_inet,
+        "onu_sn": "",
+        "paket": paket,
+        "cp_pelanggan": cp,
+        "sto": sto,
+        "status": status_booking or "ASSIGNED",
+        "qr_pelanggan": "",
+        "qr_odp": "",
+        "_odp": odp,
+        "_ts": msg_dt.timestamp() if msg_dt else 0.0,
+    }
+
+
+def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dict[str, Any] | None:
+    """Parse pesan Valins dari grup SONIC."""
+    raw = str(text or "")
+    if not raw.strip():
+        return None
+    if "VALINS ID" not in raw.upper() and "SUMMARY ODP" not in raw.upper() and "QR-CODE ODP" not in raw.upper():
+        return None
+
+    def _field(pattern: str) -> str:
+        m = re.search(pattern, raw, re.IGNORECASE | re.MULTILINE)
+        return m.group(1).strip() if m else ""
+
+    valins_id = _field(r"Valins\s+ID\s*:\s*([^\r\n]+)")
+    odp = _clean_dash(_field(r"Summary\s+ODP\s*:\s*([^\r\n]+)")).upper()
+    time_str = _clean_dash(_field(r"Time\s*:\s*([^\r\n]+)"))
+    onu_sn = _clean_dash(_field(r"ONU\s+SN\s*:\s*([^\r\n]+)")).upper()
+
+    # Parse QR-Code ODP (baris setelah header QR-Code ODP)
+    qr_odp = ""
+    qr_odp_m = re.search(r"QR-Code\s+ODP\s*\r?\n\s*([A-Za-z0-9_-]+)", raw, re.IGNORECASE)
+    if qr_odp_m:
+        cand = qr_odp_m.group(1).strip()
+        if not cand.lower().startswith("qr-code"):
+            qr_odp = cand
+
+    # Parse QR-Code Dropcore (nomor port -> kode QR)
+    dropcore_by_port: dict[str, str] = {}
+    dropcore_codes: list[str] = []
+    dc_m = re.search(r"QR-Code\s+Dropcore\s*\r?\n([\s\S]*?)(?:\r?\n\s*-{3,}|\Z)", raw, re.IGNORECASE)
+    if dc_m:
+        for ln in dc_m.group(1).splitlines():
+            pm = re.match(r"^\s*(\d+)\.\s*([A-Za-z0-9_-]+)\s*$", ln)
+            if pm:
+                port_no, code = pm.group(1), pm.group(2).strip()
+                dropcore_by_port[port_no] = code
+                if code not in dropcore_codes:
+                    dropcore_codes.append(code)
+
+    # Parse tabel port_odp|onu_id|onu_sn|sip1|sip2|no_hsi|... untuk mencocokkan no_internet -> port & onu_sn
+    hsi_map: dict[str, tuple[str, str]] = {}
+    for ln in raw.splitlines():
+        if "|" in ln and re.match(r"^\s*\d+\|", ln):
+            cols = [c.strip() for c in ln.split("|")]
+            port_no = cols[0] if len(cols) > 0 else ""
+            row_sn = cols[2] if len(cols) > 2 else ""
+            row_hsi = cols[5] if len(cols) > 5 else ""
+            if row_hsi:
+                hsi_map[row_hsi] = (port_no, row_sn)
+
+    if not odp:
+        return None
+
+    return {
+        "valins_id": valins_id,
+        "odp": odp,
+        "time": time_str,
+        "onu_sn": onu_sn,
+        "qr_odp": qr_odp,
+        "dropcore_by_port": dropcore_by_port,
+        "dropcore_codes": dropcore_codes,
+        "hsi_map": hsi_map,
+        "_ts": msg_dt.timestamp() if msg_dt else 0.0,
+    }
+
+
+def _load_nik_lookup(state_dir: Path | None) -> dict[str, str]:
+    lookup: dict[str, str] = {}
+    if not state_dir:
+        return lookup
+    ta_path = state_dir / "tech_access.json"
+    if ta_path.exists():
+        try:
+            data = json.loads(ta_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for v in data.values():
+                    if isinstance(v, dict):
+                        nm = str(v.get("name") or "").strip().upper()
+                        nk = str(v.get("nik") or "").strip()
+                        if nm and nk:
+                            lookup[nm] = nk
+        except Exception:
+            pass
+    return lookup
+
+
+def merge_pt1_and_sonic(
+    pt1_rows: list[dict[str, Any]],
+    sonic_rows: list[dict[str, Any]],
+    *,
+    nik_lookup: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Gabungkan data PT SATU dengan data teknis SONIC (berdasarkan ODP & No.Internet), dedup per order."""
+    by_order: dict[str, dict[str, Any]] = {}
+    for row in pt1_rows:
+        key = str(row.get("wonum") or row.get("no_order") or f"{row.get('nama_costumer')}:{row.get('tanggal')}").upper()
+        prev = by_order.get(key)
+        if prev is None or float(row.get("_ts") or 0) >= float(prev.get("_ts") or 0):
+            by_order[key] = dict(row)
+
+    sonic_by_odp: dict[str, list[dict[str, Any]]] = {}
+    for s in sonic_rows:
+        odp = str(s.get("odp") or "").upper()
+        if odp:
+            sonic_by_odp.setdefault(odp, []).append(s)
+    for lst in sonic_by_odp.values():
+        lst.sort(key=lambda x: float(x.get("_ts") or 0))
+
+    merged: list[dict[str, Any]] = []
+    for row in sorted(by_order.values(), key=lambda x: float(x.get("_ts") or 0)):
+        if not row.get("nik") and nik_lookup:
+            row["nik"] = nik_lookup.get(str(row.get("nama_teknisi") or "").upper(), "")
+
+        odp = str(row.get("_odp") or "").upper()
+        candidates = sonic_by_odp.get(odp, []) if odp else []
+        matched_sonic: dict[str, Any] | None = None
+        if candidates:
+            pt_ts = float(row.get("_ts") or 0)
+            after = [c for c in candidates if float(c.get("_ts") or 0) >= pt_ts]
+            matched_sonic = after[0] if after else candidates[-1]
+
+        if matched_sonic:
+            inet = str(row.get("no_internet") or "").strip()
+            hsi_map: dict[str, tuple[str, str]] = matched_sonic.get("hsi_map") or {}
+            port_no, port_sn = hsi_map.get(inet, ("", ""))
+            row["onu_sn"] = port_sn or matched_sonic.get("onu_sn") or row.get("onu_sn") or ""
+            row["qr_odp"] = matched_sonic.get("qr_odp") or row.get("qr_odp") or ""
+            drop_by_port: dict[str, str] = matched_sonic.get("dropcore_by_port") or {}
+            drop_codes: list[str] = matched_sonic.get("dropcore_codes") or []
+            if port_no and port_no in drop_by_port:
+                row["qr_pelanggan"] = drop_by_port[port_no]
+            elif len(drop_codes) == 1:
+                row["qr_pelanggan"] = drop_codes[0]
+            elif drop_codes:
+                row["qr_pelanggan"] = ", ".join(drop_codes)
+            if not row.get("tanggal_pi") and matched_sonic.get("time"):
+                t_raw = str(matched_sonic["time"])
+                tm = re.match(r"(\d{4})-(\d{2})-(\d{2})", t_raw)
+                row["tanggal_pi"] = f"{tm.group(3)}/{tm.group(2)}/{tm.group(1)}" if tm else t_raw
+            if row.get("status") in ("", "ASSIGNED"):
+                row["status"] = "VALINS"
+        merged.append(row)
+    return merged
+
+
+def build_provi_rekap_xlsx(rows: list[dict[str, Any]], period_title: str = "") -> bytes:
+    """Bangun file Excel (.xlsx) berisi tab PSB PROVI (17 kolom) & REKAP PSB."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "PSB PROVI"
+
+    title_font = Font(bold=True, size=12)
+    hdr_font = Font(bold=True, color="FFFFFF")
+    hdr_fill = PatternFill("solid", fgColor="1F4E78")
+
+    ws.append([period_title or datetime.now().strftime("%B %Y")])
+    ws["A1"].font = title_font
+    ws.append(PSB_PROVI_HEADERS)
+    for col_idx in range(1, len(PSB_PROVI_HEADERS) + 1):
+        cell = ws.cell(row=2, column=col_idx)
+        cell.font = hdr_font
+        cell.fill = hdr_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    field_keys = [
+        "tanggal",
+        "nik",
+        "nama_teknisi",
+        "type_order",
+        "no_order",
+        "wonum",
+        "tanggal_pi",
+        "nama_costumer",
+        "alamat_instalasi",
+        "no_internet",
+        "onu_sn",
+        "paket",
+        "cp_pelanggan",
+        "sto",
+        "status",
+        "qr_pelanggan",
+        "qr_odp",
+    ]
+    for r in rows:
+        ws.append([str(r.get(k) or "") for k in field_keys])
+
+    ws.freeze_panes = "A3"
+    for col in ws.columns:
+        max_len = max((len(str(c.value or "")) for c in col), default=10)
+        ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 3, 12), 42)
+
+    # Tab 2: REKAP PSB (per teknisi)
+    ws_recap = wb.create_sheet("REKAP PSB")
+    ws_recap.append(REKAP_PSB_HEADERS)
+    for col_idx in range(1, len(REKAP_PSB_HEADERS) + 1):
+        cell = ws_recap.cell(row=1, column=col_idx)
+        cell.font = hdr_font
+        cell.fill = hdr_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    counts: dict[str, dict[str, int]] = {}
+    for r in rows:
+        nm = str(r.get("nama_teknisi") or "TANPA NAMA").strip().upper()
+        tp = str(r.get("type_order") or "CREATE").strip().upper()
+        bucket = counts.setdefault(nm, {"create": 0, "modify": 0, "orbit": 0})
+        if tp == "ORBIT":
+            bucket["orbit"] += 1
+        elif tp == "MODIFY":
+            bucket["modify"] += 1
+        else:
+            bucket["create"] += 1
+
+    tot_c = tot_m = tot_o = 0
+    for nm in sorted(counts):
+        b = counts[nm]
+        tot = b["create"] + b["modify"] + b["orbit"]
+        tot_c += b["create"]
+        tot_m += b["modify"]
+        tot_o += b["orbit"]
+        ws_recap.append([nm, b["create"], b["modify"], b["orbit"], tot])
+    ws_recap.append(["TOTAL", tot_c, tot_m, tot_o, tot_c + tot_m + tot_o])
+    for col_idx in range(1, len(REKAP_PSB_HEADERS) + 1):
+        ws_recap.cell(row=ws_recap.max_row, column=col_idx).font = Font(bold=True)
+    for col in ws_recap.columns:
+        max_len = max((len(str(c.value or "")) for c in col), default=10)
+        ws_recap.column_dimensions[col[0].column_letter].width = min(max(max_len + 3, 14), 32)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _match_dialog_id(dialogs: list[Any], env_val: str, keywords: tuple[str, ...]) -> int | None:
+    if env_val.strip().lstrip("-").isdigit():
+        return int(env_val.strip())
+    for d in dialogs:
+        title = str(getattr(d, "name", "") or getattr(d, "title", "") or "").upper()
+        if any(kw in title for kw in keywords):
+            return int(d.id)
+    return None
+
+
+async def fetch_and_build_provi_rekap(
+    state_dir: Path,
+    tz: Any,
+    range_mode: str = "today",
+) -> tuple[bytes, str, dict[str, Any]]:
+    """Ambil data dari grup PT SATU & SONIC via Telethon lalu hasilkan file .xlsx."""
+    api_id_raw = os.getenv("TG_API_ID", "").strip()
+    api_hash = os.getenv("TG_API_HASH", "").strip()
+    session_str = os.getenv("TG_STRING_SESSION", "").strip()
+    if not (api_id_raw and api_hash and session_str):
+        raise RuntimeError("Kredensial Telethon (TG_API_ID / TG_API_HASH / TG_STRING_SESSION) belum diisi.")
+
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    now_dt = datetime.now(tz)
+    today_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    if range_mode == "yesterday":
+        start_dt = today_start - timedelta(days=1)
+        end_dt = today_start
+        period_lbl = start_dt.strftime("%d %B %Y")
+        fn_tag = start_dt.strftime("%Y%m%d")
+    elif range_mode == "7d":
+        start_dt = today_start - timedelta(days=6)
+        end_dt = now_dt + timedelta(seconds=1)
+        period_lbl = f"{start_dt.strftime('%d/%m/%Y')} - {now_dt.strftime('%d/%m/%Y')}"
+        fn_tag = f"7d_{now_dt.strftime('%Y%m%d')}"
+    elif range_mode == "month":
+        start_dt = today_start.replace(day=1)
+        end_dt = now_dt + timedelta(seconds=1)
+        period_lbl = f"{MONTH_NAMES_ID.get(now_dt.month, now_dt.strftime('%B'))} {now_dt.year}"
+        fn_tag = now_dt.strftime("%Y%m")
+    else:
+        start_dt = today_start
+        end_dt = now_dt + timedelta(seconds=1)
+        period_lbl = now_dt.strftime("%d/%m/%Y")
+        fn_tag = now_dt.strftime("%Y%m%d")
+
+    pt1_rows: list[dict[str, Any]] = []
+    sonic_rows: list[dict[str, Any]] = []
+    pt1_title = "-"
+    sonic_title = "-"
+
+    client = TelegramClient(StringSession(session_str), int(api_id_raw), api_hash)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError("Sesi Telethon belum terotorisasi.")
+        dialogs = await client.get_dialogs(limit=150)
+        pt1_id = _match_dialog_id(dialogs, os.getenv("PROVI_PT1_GROUP", ""), ("PT SATU", "PT1", "PT. SATU"))
+        sonic_id = _match_dialog_id(dialogs, os.getenv("PROVI_SONIC_GROUP", ""), ("SONIC",))
+        if pt1_id is None and sonic_id is None:
+            raise RuntimeError("Grup PT SATU maupun SONIC tidak ditemukan di daftar grup Telethon.")
+
+        async def _collect(chat_id: int | None, is_pt1: bool) -> str:
+            if chat_id is None:
+                return "-"
+            ent = await client.get_entity(chat_id)
+            title = str(getattr(ent, "title", "") or chat_id)
+            msg_limit = 600 if range_mode == "month" else (300 if range_mode == "7d" else 150)
+            async for msg in client.iter_messages(chat_id, limit=msg_limit):
+                mdt = getattr(msg, "date", None)
+                txt = getattr(msg, "message", "") or ""
+                if not mdt or not txt:
+                    continue
+                if mdt.tzinfo is None:
+                    mdt = mdt.replace(tzinfo=dt_timezone.utc)
+                local_dt = mdt.astimezone(tz)
+                if local_dt < start_dt:
+                    break
+                if local_dt >= end_dt:
+                    continue
+                if is_pt1:
+                    parsed = parse_pt_satu_message(txt, local_dt)
+                    if parsed:
+                        pt1_rows.append(parsed)
+                else:
+                    parsed = parse_sonic_valins_message(txt, local_dt)
+                    if parsed:
+                        sonic_rows.append(parsed)
+            return title
+
+        pt1_title = await _collect(pt1_id, True)
+        sonic_title = await _collect(sonic_id, False)
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+    nik_lookup = _load_nik_lookup(state_dir)
+    merged = merge_pt1_and_sonic(pt1_rows, sonic_rows, nik_lookup=nik_lookup)
+    xlsx_bytes = build_provi_rekap_xlsx(merged, period_title=period_lbl)
+    filename = f"REKAP_PSB_PROVI_{fn_tag}.xlsx"
+    stats = {
+        "total": len(merged),
+        "pt1_count": len(pt1_rows),
+        "sonic_count": len(sonic_rows),
+        "pt1_title": pt1_title,
+        "sonic_title": sonic_title,
+        "period": period_lbl,
+    }
+    return xlsx_bytes, filename, stats
