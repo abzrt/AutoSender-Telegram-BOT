@@ -111,7 +111,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     OPS_ASK_QUERY,
     OPS_FILTER_TECH,
     OPS_ASK_REASON,
-) = range(22)
+    WO_ASK_QUERY,
+) = range(23)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -6274,24 +6275,23 @@ async def cmd_otp(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_html("ℹ️ Saat ini tidak ada sesi WFM FLOW yang sedang menunggu OTP.")
 
 
-async def cmd_wo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_wo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Standalone ambil SS HD Workorder langsung dari WFM FLOW: /wo <WONUM/No AO/No SC> [opsional: nama/NIK teknisi]."""
     if not update.message or not update.effective_chat:
-        return
+        return ConversationHandler.END
     config: BotConfig = context.bot_data["config"]
     if not is_admin(update, config, context.bot_data):
         await deny_access(update)
-        return
+        return ConversationHandler.END
     args = context.args or []
     if not args:
         await update.message.reply_html(
             "<b>🖥️ WFM FLOW Standalone</b>\n\n"
-            "Gunakan (bisa <b>WONUM</b>, <b>No AO</b>, atau <b>No SC</b>):\n"
-            "• <code>/wo WO069272106</code>\n"
-            "• <code>/wo AOi4261128103031812876ff0</code>\n"
-            "• <code>/wo WO069272106 ARIFIN</code> — kirim otomatis ke channel teknisi"
+            "Silakan langsung masukkan <b>No AO</b>, <b>No SC</b>, atau <b>No WO</b> "
+            "(contoh: <code>WO069272106</code> atau <code>AOi4261128103031812876ff0</code>):",
+            reply_markup=build_cancel_keyboard(),
         )
-        return
+        return WO_ASK_QUERY
     raw_query = args[0].strip()
     wonum = raw_query.upper() if re.fullmatch(r"WO\d{5,}", raw_query, re.IGNORECASE) else raw_query
     tech_query = " ".join(args[1:]).strip()
@@ -6379,6 +6379,18 @@ async def cmd_wo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
 
     asyncio.create_task(_run_wo_task())
+    return ConversationHandler.END
+
+
+async def wo_receive_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_chat:
+        return WO_ASK_QUERY
+    parts = update.message.text.strip().split()
+    if not parts:
+        await update.message.reply_text("Masukkan No AO, No SC, atau No WO:")
+        return WO_ASK_QUERY
+    context.args = parts
+    return await cmd_wo(update, context)
 
 
 def _spawn_ont_task(
@@ -7201,6 +7213,7 @@ def main() -> None:
             CallbackQueryHandler(ops_filter_start, pattern=r"^ops:filter$"),
             CallbackQueryHandler(ops_reason_start, pattern=r"^ops:reason$"),
             CommandHandler(["assign", "reassign"], cmd_assign),
+            CommandHandler(["wo", "ao", "sc"], cmd_wo),
         ],
         states={
             ASK_TARGET: [
@@ -7301,6 +7314,9 @@ def main() -> None:
             OPS_ASK_REASON: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, ops_receive_reason),
             ],
+            WO_ASK_QUERY: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, wo_receive_query),
+            ],
         },
         fallbacks=[
             CallbackQueryHandler(wiz_cancel, pattern=r"^wiz:cancel$"),
@@ -7335,7 +7351,6 @@ def main() -> None:
     application.add_handler(CommandHandler("reload", cmd_reload))
     application.add_handler(CommandHandler("otp", cmd_otp))
     application.add_handler(CommandHandler("otpops", cmd_otpops))
-    application.add_handler(CommandHandler(["wo", "ao", "sc"], cmd_wo))
     application.add_handler(CommandHandler("listpsb", cmd_listpsb))
     application.add_handler(CommandHandler("listclosing", cmd_listclosing))
     application.add_handler(CallbackQueryHandler(handle_menu_callback))
