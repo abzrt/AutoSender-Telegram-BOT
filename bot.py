@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import difflib
 import html
 import io
 import json
@@ -114,8 +115,11 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     WO_ASK_QUERY,
     CHK_ASK_ORDER,
     TECH_ADD_INPUT,
-    TECH_REG_INPUT,
-) = range(26)
+    TECH_REG_NAME,
+    TECH_REG_NIK,
+    TECH_REG_STO,
+    TECH_REG_DIV,
+) = range(29)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -1721,6 +1725,145 @@ def save_tech_pending(state_dir: Path, data: dict[str, dict[str, str]]) -> None:
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as exc:
         logger.warning("Gagal menyimpan tech_pending.json: %s", exc)
+
+
+def load_lensa_tech_cache(state_dir: Path) -> list[dict[str, str]]:
+    """Muat cache daftar teknisi Lensa Ops (value=NIK, label=Nama - NIK [STO/DIV])."""
+    path = state_dir / "lensa_tech_cache.json"
+    if not path.exists():
+        return []
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+            return [
+                {"value": str(x.get("value") or "").strip(), "label": str(x.get("label") or "").strip()}
+                for x in loaded
+                if isinstance(x, dict) and (x.get("value") or x.get("label"))
+            ]
+    except Exception:
+        pass
+    return []
+
+
+def save_lensa_tech_cache(state_dir: Path, techs: list[dict[str, str]]) -> None:
+    """Gabungkan & simpan daftar teknisi Lensa Ops ke cache lokal."""
+    if not techs:
+        return
+    existing = load_lensa_tech_cache(state_dir)
+    merged: dict[str, dict[str, str]] = {}
+    for item in existing + techs:
+        val = str(item.get("value") or "").strip()
+        lbl = str(item.get("label") or val).strip()
+        key = val or lbl.lower()
+        if key:
+            merged[key] = {"value": val, "label": lbl}
+    path = state_dir / "lensa_tech_cache.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(list(merged.values()), ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Gagal menyimpan lensa_tech_cache.json: %s", exc)
+
+
+def parse_lensa_tech_label(item: dict[str, str]) -> dict[str, str]:
+    """Ekstrak nama, NIK, STO, dan divisi dari label teknisi Lensa Ops."""
+    val = str(item.get("value") or "").strip()
+    lbl = str(item.get("label") or val).strip()
+    sto = ""
+    div = ""
+    core = lbl
+    br_m = re.search(r"\[([^\]]+)\]\s*$", lbl)
+    if br_m:
+        core = lbl[: br_m.start()].strip()
+        parts = [p.strip().upper() for p in re.split(r"[/,;|\s]+", br_m.group(1)) if p.strip()]
+        for p in parts:
+            if not sto and p in AVAILABLE_STOS:
+                sto = p
+            if not div:
+                nd = normalize_tech_division(p)
+                if nd:
+                    div = nd
+    name_part = core
+    nik_part = val
+    if " - " in core:
+        left, right = core.rsplit(" - ", 1)
+        if right.strip():
+            name_part = left.strip()
+            if not nik_part:
+                nik_part = right.strip()
+    return {
+        "name": name_part.strip() or lbl,
+        "nik": nik_part.strip(),
+        "sto": sto,
+        "division": div,
+        "label": lbl,
+    }
+
+
+def _norm_name_tokens(text: str) -> str:
+    return re.sub(r"[^a-z0-9\s]", " ", str(text or "").lower()).strip()
+
+
+def match_lensa_technician(
+    query_name: str,
+    state_dir: Path,
+    bot_data: dict[str, Any] | None = None,
+    *,
+    nik_hint: str = "",
+    limit: int = 5,
+) -> list[dict[str, str]]:
+    """Cari kandidat teknisi di cache Lensa Ops dengan fuzzy matching untuk mengatasi typo."""
+    pool: list[dict[str, str]] = list(load_lensa_tech_cache(state_dir))
+    if bot_data:
+        for sess in (bot_data.get("ops_pending") or {}).values():
+            if isinstance(sess, dict):
+                pool.extend(sess.get("all_technicians") or sess.get("technicians") or [])
+    seen_keys: set[str] = set()
+    parsed: list[dict[str, str]] = []
+    for item in pool:
+        if not isinstance(item, dict):
+            continue
+        p = parse_lensa_tech_label(item)
+        key = p["nik"] or p["name"].lower()
+        if not key or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        parsed.append(p)
+
+    clean_nik = str(nik_hint or "").strip()
+    if clean_nik:
+        exact_nik = [p for p in parsed if p["nik"] == clean_nik]
+        if exact_nik:
+            return exact_nik[:limit]
+
+    q_norm = " ".join(_norm_name_tokens(query_name).split())
+    if not q_norm:
+        return []
+
+    scored: list[tuple[float, dict[str, str]]] = []
+    q_tokens = q_norm.split()
+    for p in parsed:
+        c_norm = " ".join(_norm_name_tokens(p["name"]).split())
+        if not c_norm:
+            continue
+        if q_norm == c_norm:
+            score = 1.0
+        elif q_norm in c_norm or c_norm in q_norm:
+            score = 0.92
+        else:
+            full_ratio = difflib.SequenceMatcher(None, q_norm, c_norm).ratio()
+            c_tokens = c_norm.split()
+            tok_scores = [
+                max((difflib.SequenceMatcher(None, qt, ct).ratio() for ct in c_tokens), default=0.0)
+                for qt in q_tokens
+            ]
+            tok_avg = sum(tok_scores) / len(tok_scores) if tok_scores else 0.0
+            score = max(full_ratio, tok_avg * 0.95)
+        if score >= 0.58:
+            scored.append((score, p))
+
+    scored.sort(key=lambda x: (-x[0], x[1]["name"]))
+    return [item for _, item in scored[:limit]]
 
 
 def get_tech_user(update: Update, config: BotConfig) -> dict[str, str] | None:
@@ -8196,6 +8339,7 @@ def _spawn_ops_search_task(
                     return
 
             all_techs = res["technicians"]
+            save_lensa_tech_cache(config.schedules_file.parent, all_techs)
             tech_sto_scope = (
                 [normalize_tech_sto(str(auto_tech_info.get("sto") or ""))]
                 if (is_tech_only and auto_tech_info and normalize_tech_sto(str(auto_tech_info.get("sto") or "")))
@@ -8668,56 +8812,213 @@ async def tech_add_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
     return ConversationHandler.END
 
 
+def _build_tech_reg_sto_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🏢 NNK", callback_data="techreg:sto:NNK"),
+                InlineKeyboardButton("🏢 SNY", callback_data="techreg:sto:SNY"),
+            ],
+            [
+                InlineKeyboardButton("🏢 MLN", callback_data="techreg:sto:MLN"),
+                InlineKeyboardButton("🏢 TPE", callback_data="techreg:sto:TPE"),
+            ],
+            [InlineKeyboardButton("❌ Batal", callback_data="wiz:cancel")],
+        ]
+    )
+
+
+def _build_tech_reg_div_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🛠️ ASSURANCE", callback_data="techreg:div:ASSURANCE"),
+                InlineKeyboardButton("🔧 MAINTENANCE", callback_data="techreg:div:MAINTENANCE"),
+            ],
+            [InlineKeyboardButton("📡 PROVISIONING", callback_data="techreg:div:PROVISIONING")],
+            [InlineKeyboardButton("❌ Batal", callback_data="wiz:cancel")],
+        ]
+    )
+
+
 async def tech_reg_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Alur verifikasi mandiri untuk teknisi yang belum terdaftar."""
+    """Alur verifikasi mandiri per-item (1/4 Nama -> 2/4 NIK -> 3/4 STO -> 4/4 Divisi)."""
     query = update.callback_query
     user = update.effective_user
     if not query or not user:
         return ConversationHandler.END
     await query.answer()
+    if context.user_data is not None:
+        context.user_data["tech_reg"] = {}
     await query.edit_message_text(
-        "<b>📝 Verifikasi / Pendaftaran Teknisi</b>\n\n"
+        "<b>📝 Verifikasi Teknisi (Langkah 1/4 — Nama)</b>\n\n"
         f"User ID Anda: <code>{user.id}</code>\n\n"
-        "Kirim data diri Anda dengan format:\n"
-        "<code>NAMA | NIK | STO | DIVISI</code>\n\n"
-        "Contoh:\n"
-        "<code>RA'AFIANSYAH | 16995123 | NNK | ASSURANCE</code>\n\n"
-        "• Pilihan STO: <code>NNK</code>, <code>SNY</code>, <code>MLN</code>, <code>TPE</code>\n"
-        "• Pilihan Divisi: <code>ASSURANCE</code>, <code>MAINTENANCE</code>, <code>PROVISIONING</code>",
+        "Ketik <b>Nama Lengkap</b> Anda:\n"
+        "<i>(Jika ada typo/salah ketik, bot otomatis mencocokkan dengan database Lensa Ops.)</i>",
         parse_mode="HTML",
         reply_markup=build_cancel_keyboard(),
     )
-    return TECH_REG_INPUT
+    return TECH_REG_NAME
 
 
-async def tech_reg_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if not update.message or not update.message.text or not update.effective_user:
-        return TECH_REG_INPUT
+async def tech_reg_name(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text:
+        return TECH_REG_NAME
+    raw_name = update.message.text.strip()
+    if len(raw_name) < 2:
+        await update.message.reply_html("❌ Nama terlalu pendek. Ketik Nama Lengkap Anda:", reply_markup=build_cancel_keyboard())
+        return TECH_REG_NAME
+
     config: BotConfig = context.bot_data["config"]
-    user = update.effective_user
-    segs = [s.strip() for s in update.message.text.strip().split("|")]
-    if len(segs) < 4:
+    state_dir = config.schedules_file.parent
+    matches = match_lensa_technician(raw_name, state_dir, context.bot_data)
+    reg = context.user_data.setdefault("tech_reg", {}) if context.user_data is not None else {}
+    reg["raw_name"] = raw_name.upper()
+    reg["candidates"] = matches
+
+    if matches:
+        buttons: list[list[InlineKeyboardButton]] = []
+        for idx, m in enumerate(matches):
+            extra = f" | {m['sto']}/{m['division']}" if (m.get("sto") or m.get("division")) else ""
+            nik_s = m.get("nik") or "-"
+            btn_lbl = f"✅ {m['name']} ({nik_s}{extra})"
+            if len(btn_lbl) > 56:
+                btn_lbl = btn_lbl[:53] + "..."
+            buttons.append([InlineKeyboardButton(btn_lbl, callback_data=f"techreg:pick:{idx}")])
+        buttons.append([InlineKeyboardButton(f"✍️ Tetap pakai \"{raw_name[:20]}\"", callback_data="techreg:pick:manual")])
+        buttons.append([InlineKeyboardButton("❌ Batal", callback_data="wiz:cancel")])
         await update.message.reply_html(
-            "❌ Format belum lengkap. Wajib 4 kolom dipisah <code>|</code>:\n"
-            "<code>NAMA | NIK | STO | DIVISI</code>\n"
-            "Contoh: <code>RA'AFIANSYAH | 16995123 | NNK | ASSURANCE</code>"
+            "<b>🔍 Ditemukan nama yang cocok di database Lensa Ops:</b>\n"
+            "Pilih nama Anda agar otomatis sesuai dengan data Lensa Ops (NIK ikut terisi):",
+            reply_markup=InlineKeyboardMarkup(buttons),
         )
-        return TECH_REG_INPUT
+        return TECH_REG_NAME
 
-    t_name = segs[0].strip()
-    t_nik = segs[1].strip()
-    t_sto = normalize_tech_sto(segs[2])
-    t_div = normalize_tech_division(segs[3])
+    reg["name"] = raw_name.upper()
+    await update.message.reply_html(
+        "<b>📝 Verifikasi Teknisi (Langkah 2/4 — NIK)</b>\n\n"
+        f"• Nama: <b>{html.escape(reg['name'])}</b>\n\n"
+        "Ketik <b>NIK</b> Anda (tanpa spasi):",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return TECH_REG_NIK
 
-    if not t_name or not t_nik or " " in t_nik:
-        await update.message.reply_html("❌ Nama dan NIK wajib diisi (NIK tanpa spasi).")
-        return TECH_REG_INPUT
-    if not t_sto:
-        await update.message.reply_html("❌ STO tidak valid. Pilih: <code>NNK</code>, <code>SNY</code>, <code>MLN</code>, atau <code>TPE</code>.")
-        return TECH_REG_INPUT
-    if not t_div:
-        await update.message.reply_html("❌ Divisi tidak valid. Pilih: <code>ASSURANCE</code>, <code>MAINTENANCE</code>, atau <code>PROVISIONING</code>.")
-        return TECH_REG_INPUT
+
+async def tech_reg_pick(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if not query:
+        return TECH_REG_NAME
+    await query.answer()
+    choice = (query.data or "").split(":", 2)[2]
+    reg = context.user_data.setdefault("tech_reg", {}) if context.user_data is not None else {}
+    if choice == "manual":
+        reg["name"] = reg.get("raw_name") or ""
+        await query.edit_message_text(
+            "<b>📝 Verifikasi Teknisi (Langkah 2/4 — NIK)</b>\n\n"
+            f"• Nama: <b>{html.escape(reg['name'])}</b>\n\n"
+            "Ketik <b>NIK</b> Anda (tanpa spasi):",
+            parse_mode="HTML",
+            reply_markup=build_cancel_keyboard(),
+        )
+        return TECH_REG_NIK
+
+    try:
+        idx = int(choice)
+    except ValueError:
+        return TECH_REG_NAME
+    candidates: list[dict[str, str]] = reg.get("candidates") or []
+    if not (0 <= idx < len(candidates)):
+        return TECH_REG_NAME
+    picked = candidates[idx]
+    reg["name"] = picked["name"]
+    if picked.get("nik"):
+        reg["nik"] = picked["nik"]
+        await query.edit_message_text(
+            "<b>📝 Verifikasi Teknisi (Langkah 3/4 — Pilih STO)</b>\n\n"
+            f"• Nama (Lensa): <b>{html.escape(reg['name'])}</b>\n"
+            f"• NIK: <code>{html.escape(reg['nik'])}</code>\n\n"
+            "Pilih <b>STO</b> tempat Anda bekerja:",
+            parse_mode="HTML",
+            reply_markup=_build_tech_reg_sto_keyboard(),
+        )
+        return TECH_REG_STO
+
+    await query.edit_message_text(
+        "<b>📝 Verifikasi Teknisi (Langkah 2/4 — NIK)</b>\n\n"
+        f"• Nama (Lensa): <b>{html.escape(reg['name'])}</b>\n\n"
+        "Ketik <b>NIK</b> Anda (tanpa spasi):",
+        parse_mode="HTML",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return TECH_REG_NIK
+
+
+async def tech_reg_nik(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text:
+        return TECH_REG_NIK
+    t_nik = update.message.text.strip()
+    if not t_nik or " " in t_nik:
+        await update.message.reply_html("❌ NIK tidak boleh kosong atau mengandung spasi. Ketik ulang NIK Anda:", reply_markup=build_cancel_keyboard())
+        return TECH_REG_NIK
+
+    config: BotConfig = context.bot_data["config"]
+    reg = context.user_data.setdefault("tech_reg", {}) if context.user_data is not None else {}
+    reg["nik"] = t_nik
+    nik_matches = match_lensa_technician("", config.schedules_file.parent, context.bot_data, nik_hint=t_nik, limit=1)
+    auto_note = ""
+    if nik_matches:
+        reg["name"] = nik_matches[0]["name"]
+        auto_note = " <i>(disesuaikan dari database Lensa)</i>"
+
+    await update.message.reply_html(
+        "<b>📝 Verifikasi Teknisi (Langkah 3/4 — Pilih STO)</b>\n\n"
+        f"• Nama: <b>{html.escape(reg.get('name') or '-')}</b>{auto_note}\n"
+        f"• NIK: <code>{html.escape(t_nik)}</code>\n\n"
+        "Pilih <b>STO</b> tempat Anda bekerja:",
+        reply_markup=_build_tech_reg_sto_keyboard(),
+    )
+    return TECH_REG_STO
+
+
+async def tech_reg_sto(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    if not query:
+        return TECH_REG_STO
+    sto_val = normalize_tech_sto((query.data or "").split(":", 2)[2])
+    if not sto_val:
+        await query.answer("STO tidak valid.", show_alert=True)
+        return TECH_REG_STO
+    await query.answer()
+    reg = context.user_data.setdefault("tech_reg", {}) if context.user_data is not None else {}
+    reg["sto"] = sto_val
+    await query.edit_message_text(
+        "<b>📝 Verifikasi Teknisi (Langkah 4/4 — Pilih Divisi)</b>\n\n"
+        f"• Nama: <b>{html.escape(reg.get('name') or '-')}</b>\n"
+        f"• NIK: <code>{html.escape(reg.get('nik') or '-')}</code>\n"
+        f"• STO: <b>{html.escape(sto_val)}</b>\n\n"
+        "Pilih <b>Divisi</b> Anda:",
+        parse_mode="HTML",
+        reply_markup=_build_tech_reg_div_keyboard(),
+    )
+    return TECH_REG_DIV
+
+
+async def tech_reg_div(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return ConversationHandler.END
+    div_val = normalize_tech_division((query.data or "").split(":", 2)[2])
+    if not div_val:
+        await query.answer("Divisi tidak valid.", show_alert=True)
+        return TECH_REG_DIV
+    await query.answer()
+
+    config: BotConfig = context.bot_data["config"]
+    reg = (context.user_data or {}).pop("tech_reg", {}) if context.user_data is not None else {}
+    t_name = str(reg.get("name") or user.full_name or "-").strip()
+    t_nik = str(reg.get("nik") or "-").strip()
+    t_sto = str(reg.get("sto") or "-").strip()
 
     state_dir = config.schedules_file.parent
     pending = load_tech_pending(state_dir)
@@ -8727,19 +9028,20 @@ async def tech_reg_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         "name": t_name,
         "nik": t_nik,
         "sto": t_sto,
-        "division": t_div,
+        "division": div_val,
         "username": uname,
         "requested_at": datetime.now(config.timezone).isoformat(timespec="seconds"),
     }
     save_tech_pending(state_dir, pending)
 
-    await update.message.reply_html(
+    await query.edit_message_text(
         "✅ <b>Pengajuan verifikasi terkirim ke Admin!</b>\n\n"
         f"• Nama: <b>{html.escape(t_name)}</b>\n"
         f"• NIK: <code>{html.escape(t_nik)}</code>\n"
         f"• STO: <b>{html.escape(t_sto)}</b>\n"
-        f"• Divisi: <b>{html.escape(t_div)}</b>\n\n"
-        "Mohon tunggu persetujuan Admin. Anda akan mendapat notifikasi otomatis setelah disetujui."
+        f"• Divisi: <b>{html.escape(div_val)}</b>\n\n"
+        "Mohon tunggu persetujuan Admin. Anda akan mendapat notifikasi otomatis setelah disetujui.",
+        parse_mode="HTML",
     )
 
     admin_ids = set(config.admin_ids) | set(context.bot_data.get("extra_admins", set()))
@@ -8749,7 +9051,7 @@ async def tech_reg_save(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         f"• Nama: <b>{html.escape(t_name)}</b>\n"
         f"• NIK: <code>{html.escape(t_nik)}</code>\n"
         f"• STO: <b>{html.escape(t_sto)}</b>\n"
-        f"• Divisi: <b>{html.escape(t_div)}</b>"
+        f"• Divisi: <b>{html.escape(div_val)}</b>"
     )
     notify_kb = InlineKeyboardMarkup(
         [
@@ -9234,8 +9536,18 @@ def main() -> None:
             TECH_ADD_INPUT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, tech_add_save),
             ],
-            TECH_REG_INPUT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, tech_reg_save),
+            TECH_REG_NAME: [
+                CallbackQueryHandler(tech_reg_pick, pattern=r"^techreg:pick:.+$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, tech_reg_name),
+            ],
+            TECH_REG_NIK: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, tech_reg_nik),
+            ],
+            TECH_REG_STO: [
+                CallbackQueryHandler(tech_reg_sto, pattern=r"^techreg:sto:.+$"),
+            ],
+            TECH_REG_DIV: [
+                CallbackQueryHandler(tech_reg_div, pattern=r"^techreg:div:.+$"),
             ],
         },
         fallbacks=[
@@ -9244,7 +9556,7 @@ def main() -> None:
             CommandHandler(["start", "help", "menu"], wiz_fallback_menu),
             CallbackQueryHandler(
                 wiz_fallback_callback,
-                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:add$)tech:|(?!techreg:start$)techreg:)",
+                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:add$)tech:|(?!techreg:)techreg:)",
             ),
         ],
         allow_reentry=True,
