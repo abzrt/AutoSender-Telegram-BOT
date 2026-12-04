@@ -237,6 +237,7 @@ def build_autosender_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("💾 Backup Data", callback_data="menu:backup"),
             ],
             [
+                InlineKeyboardButton("🎛️ Filter STO", callback_data="sto:menu"),
                 InlineKeyboardButton("🆔 Cek Chat ID", callback_data="menu:chatid"),
                 InlineKeyboardButton("🔄 Reload", callback_data="menu:reload"),
             ],
@@ -4322,7 +4323,39 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    if data.startswith("ops:page:") or data == "ops:resetfilter":
+    if data in ("sto:menu", "sto:frompicker"):
+        selected = load_sto_filter(config.schedules_file.parent)
+        txt, markup = render_sto_filter_menu(selected, from_picker=(data == "sto:frompicker"))
+        try:
+            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
+        return
+
+    if data.startswith("sto:tog:") or data.startswith("sto:all:"):
+        parts = data.split(":")
+        ctx_mode = parts[-1] if parts else "menu"
+        if data.startswith("sto:all:"):
+            selected = list(AVAILABLE_STOS)
+        else:
+            target_sto = parts[2].upper() if len(parts) > 2 else ""
+            selected = load_sto_filter(config.schedules_file.parent)
+            if target_sto in selected:
+                if len(selected) > 1:
+                    selected = [s for s in selected if s != target_sto]
+            elif target_sto in AVAILABLE_STOS:
+                selected.append(target_sto)
+        save_sto_filter(config.schedules_file.parent, selected)
+        txt, markup = render_sto_filter_menu(selected, from_picker=(ctx_mode == "picker"))
+        try:
+            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
+        return
+
+    if data == "ops:backpicker" or data.startswith("ops:page:") or data == "ops:resetfilter":
         chat = update.effective_chat
         if chat:
             sess = context.bot_data.get("ops_pending", {}).get(chat.id)
@@ -4332,7 +4365,13 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     reply_markup=build_back_menu_keyboard(),
                 )
                 return
-            if data == "ops:resetfilter":
+            if data == "ops:backpicker":
+                active_stos = load_sto_filter(config.schedules_file.parent)
+                raw_techs = sess.get("all_technicians") or sess.get("technicians") or []
+                sess["technicians"] = filter_technicians_by_sto(raw_techs, active_stos)
+                sess["sto_filter"] = active_stos
+                page = 0
+            elif data == "ops:resetfilter":
                 sess["filter"] = ""
                 page = 0
             else:
@@ -7529,6 +7568,94 @@ async def cmd_ukuront(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     return ConversationHandler.END
 
 
+AVAILABLE_STOS: tuple[str, ...] = ("NNK", "SNY", "MLN", "TPE")
+
+
+def load_sto_filter(state_dir: Path) -> list[str]:
+    path = state_dir / "sto_filter.json"
+    if not path.exists():
+        return list(AVAILABLE_STOS)
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+            cleaned = [s for s in AVAILABLE_STOS if s in {str(x).strip().upper() for x in loaded}]
+            if cleaned:
+                return cleaned
+    except Exception:
+        pass
+    return list(AVAILABLE_STOS)
+
+
+def save_sto_filter(state_dir: Path, stos: list[str]) -> list[str]:
+    cleaned = [s for s in AVAILABLE_STOS if s in {str(x).strip().upper() for x in stos}]
+    if not cleaned:
+        cleaned = list(AVAILABLE_STOS)
+    path = state_dir / "sto_filter.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Gagal menyimpan sto_filter.json: %s", exc)
+    return cleaned
+
+
+def filter_technicians_by_sto(techs: list[dict[str, str]], selected_stos: list[str]) -> list[dict[str, str]]:
+    active = {s.strip().upper() for s in selected_stos if s.strip()}
+    if not active or active == set(AVAILABLE_STOS):
+        return list(techs)
+    out: list[dict[str, str]] = []
+    for item in techs:
+        lbl = str(item.get("label") or "").upper()
+        # Cek tag [NNK/...] atau [SNY/...] di label teknisi
+        m = re.search(r"\[([A-Z0-9,/]+)", lbl)
+        if m:
+            parts = {p.strip() for p in re.split(r"[,/]+", m.group(1)) if p.strip()}
+            if parts & set(AVAILABLE_STOS):
+                if parts & active:
+                    out.append(item)
+                continue
+        out.append(item)
+    return out
+
+
+def render_sto_filter_menu(selected_stos: list[str], *, from_picker: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    ctx_mode = "picker" if from_picker else "menu"
+    selected_set = {s.upper() for s in selected_stos}
+    active_str = ", ".join(s for s in AVAILABLE_STOS if s in selected_set) or "-"
+    text = (
+        "🎛️ <b>Filter STO Teknisi &amp; Order</b>\n\n"
+        f"STO aktif saat ini: <code>{html.escape(active_str)}</code>\n"
+        "Klik STO di bawah untuk aktifkan / nonaktifkan (minimal 1 STO):"
+    )
+    rows = [
+        [
+            InlineKeyboardButton(
+                f"{'✅' if s in selected_set else '⬜'} {s}",
+                callback_data=f"sto:tog:{s}:{ctx_mode}",
+            )
+            for s in AVAILABLE_STOS[:2]
+        ],
+        [
+            InlineKeyboardButton(
+                f"{'✅' if s in selected_set else '⬜'} {s}",
+                callback_data=f"sto:tog:{s}:{ctx_mode}",
+            )
+            for s in AVAILABLE_STOS[2:]
+        ],
+        [InlineKeyboardButton("🌐 Pilih Semua (4 STO)", callback_data=f"sto:all:{ctx_mode}")],
+    ]
+    if from_picker:
+        rows.append([InlineKeyboardButton("⬅️ Kembali ke Pilih Teknisi", callback_data="ops:backpicker")])
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton("⬅️ Kembali ke Setting", callback_data="menu:setting"),
+                InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+            ]
+        )
+    return text, InlineKeyboardMarkup(rows)
+
+
 def _render_ops_picker_view(session: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     """Bangun teks detail order Lensa Ops + tombol pilihan teknisi berpaginasi."""
     query_text = str(session.get("query") or "")
@@ -7577,7 +7704,13 @@ def _render_ops_picker_view(session: dict[str, Any]) -> tuple[str, InlineKeyboar
     if nav_row:
         buttons.append(nav_row)
 
-    tool_row: list[InlineKeyboardButton] = [InlineKeyboardButton("🔍 Cari Nama / NIK", callback_data="ops:filter")]
+    tool_row: list[InlineKeyboardButton] = [
+        InlineKeyboardButton("🔍 Cari Nama / NIK", callback_data="ops:filter"),
+        InlineKeyboardButton(
+            f"🎛️ STO ({','.join(session.get('sto_filter') or AVAILABLE_STOS)})",
+            callback_data="sto:frompicker",
+        ),
+    ]
     if flt:
         tool_row.append(InlineKeyboardButton("🔄 Reset Filter", callback_data="ops:resetfilter"))
     buttons.append(tool_row)
@@ -7611,12 +7744,17 @@ def _spawn_ops_search_task(
 
     async def _run() -> None:
         try:
-            res = await worker.search_order(query_text, _notify_otp)
+            active_stos = load_sto_filter(config.schedules_file.parent)
+            res = await worker.search_order(query_text, _notify_otp, allowed_stos=AVAILABLE_STOS)
+            all_techs = res["technicians"]
+            filtered_techs = filter_technicians_by_sto(all_techs, active_stos)
             sess = {
                 "query": res["query"],
                 "order": res["order"],
                 "sto": res["sto"],
-                "technicians": res["technicians"],
+                "all_technicians": all_techs,
+                "technicians": filtered_techs,
+                "sto_filter": active_stos,
                 "filter": tech_filter,
                 "page": 0,
                 "origin": origin,
@@ -7950,6 +8088,19 @@ async def cmd_otpops(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_html("ℹ️ Saat ini tidak ada sesi Lensa Ops yang sedang menunggu OTP.")
 
 
+async def cmd_sto(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Buka menu Filter STO (NNK, SNY, MLN, TPE)."""
+    if not update.message:
+        return
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return
+    selected = load_sto_filter(config.schedules_file.parent)
+    txt, markup = render_sto_filter_menu(selected, from_picker=False)
+    await update.message.reply_html(txt, reply_markup=markup)
+
+
 async def cmd_checklist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Buka menu Checklist Hasil Pekerjaan (Provisioning / Assurance / Maintenance)."""
     if not update.message:
@@ -8157,6 +8308,7 @@ async def post_init(application: Application) -> None:
             BotCommand("menu", "Buka menu utama interaktif"),
             BotCommand("wo", "Ambil SS HD Workorder (WONUM / No AO / No SC)"),
             BotCommand("assign", "Assign WO Provisioning / INC Assurance (Lensa Ops)"),
+            BotCommand("sto", "Filter STO aktif (NNK, SNY, MLN, TPE)"),
             BotCommand("checklist", "Checklist hasil pekerjaan (Prov/Assur/Maint)"),
             BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
             BotCommand("ukuront", "Ukur ONT via I-Booster (Lensa)"),
@@ -8410,6 +8562,7 @@ def main() -> None:
     application.add_handler(CommandHandler("otpops", cmd_otpops))
     application.add_handler(CommandHandler("listpsb", cmd_listpsb))
     application.add_handler(CommandHandler("listclosing", cmd_listclosing))
+    application.add_handler(CommandHandler("sto", cmd_sto))
     application.add_handler(CommandHandler("checklist", cmd_checklist))
     application.add_handler(CallbackQueryHandler(handle_menu_callback))
 

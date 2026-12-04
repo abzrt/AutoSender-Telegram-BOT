@@ -411,9 +411,16 @@ class OpsAssignWorker:
         return self._lc_token, list(self._lc_allowed_areas)
 
     @staticmethod
-    def _build_lensacore_techs(widget_data: dict[str, Any]) -> list[dict[str, str]]:
-        """Susun daftar teknisi dari w_dispatch_list khusus untuk STO NNK dan SNY (terurut nama)."""
-        allowed_stos = {"NNK", "SNY"}
+    def _build_lensacore_techs(
+        widget_data: dict[str, Any],
+        allowed_stos: set[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> list[dict[str, str]]:
+        """Susun daftar teknisi dari w_dispatch_list sesuai filter STO (NNK, SNY, MLN, TPE)."""
+        target_stos = (
+            {str(s).strip().upper() for s in allowed_stos if str(s).strip()}
+            if allowed_stos is not None
+            else {"NNK", "SNY", "MLN", "TPE"}
+        )
         seen: set[str] = set()
         result: list[dict[str, str]] = []
         for bucket in ("technicians", "reassign_technicians"):
@@ -431,14 +438,15 @@ class OpsAssignWorker:
                     for z in re.split(r"[,;/\s]+", str(item.get("workzone") or ""))
                     if z.strip()
                 }
-                if not (wzs & allowed_stos):
+                if target_stos and not (wzs & target_stos):
                     continue
                 seen.add(nik)
                 name = str(item.get("name") or nik).strip()
                 utype = str(item.get("user_type") or item.get("unit") or "").strip()
                 short_tag = utype.replace("TEKNISI_", "")[:12]
-                sto_tag = "/".join(sorted(wzs & allowed_stos))
-                label = f"{name} - {nik} [{sto_tag}" + (f"/{short_tag}]" if short_tag else "]")
+                matched_wzs = sorted(wzs & target_stos) if target_stos else sorted(wzs)
+                sto_tag = "/".join(matched_wzs)
+                label = f"{name} - {nik}" + (f" [{sto_tag}" + (f"/{short_tag}]" if short_tag else "]") if sto_tag else (f" [{short_tag}]" if short_tag else ""))
                 result.append({"value": nik, "label": label})
         result.sort(key=lambda x: x["label"].lower())
         return result
@@ -448,6 +456,8 @@ class OpsAssignWorker:
         client: httpx.AsyncClient,
         clean_q: str,
         notify_otp_cb: Callable[[str], Awaitable[None]] | None,
+        *,
+        allowed_stos: set[str] | list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
         """Cari WO Fulfillment / INC Assurance langsung di Lensa Core (w_dispatch_list)."""
         tok, areas = await self._get_lensacore_session(client, notify_otp_cb)
@@ -489,7 +499,7 @@ class OpsAssignWorker:
                             "query": clean_q,
                             "order": {**item, "_ops_kind": "ff"},
                             "sto": order_sto,
-                            "technicians": self._build_lensacore_techs(wd),
+                            "technicians": self._build_lensacore_techs(wd, allowed_stos),
                         }
 
                 for item in wd.get("assurance_workorders") or []:
@@ -502,7 +512,7 @@ class OpsAssignWorker:
                             "query": clean_q,
                             "order": {**item, "_ops_kind": "asr"},
                             "sto": order_sto,
-                            "technicians": self._build_lensacore_techs(wd),
+                            "technicians": self._build_lensacore_techs(wd, allowed_stos),
                         }
 
             # 2. Fallback outside-week lookup (dispatch_lookup_assurance / dispatch_lookup_wo)
@@ -566,7 +576,7 @@ class OpsAssignWorker:
                         "query": clean_q,
                         "order": mapped,
                         "sto": order_sto,
-                        "technicians": self._build_lensacore_techs(wd_ref),
+                        "technicians": self._build_lensacore_techs(wd_ref, allowed_stos),
                     }
         return None
 
@@ -574,6 +584,8 @@ class OpsAssignWorker:
         self,
         query: str,
         notify_otp_cb: Callable[[str], Awaitable[None]] | None = None,
+        *,
+        allowed_stos: set[str] | list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Cari WO Provisioning / INC Assurance di ops.tacc.id (utamakan Lensa Core w_dispatch_list) & ambil teknisi."""
         clean_q = (query or "").strip().upper()
@@ -586,7 +598,7 @@ class OpsAssignWorker:
 
             # Utamakan Lensa Core (w_dispatch_list) agar assign mengupdate ops.tacc.id & WFMTA sekaligus
             try:
-                lc_res = await self._search_order_lensacore(client, clean_q, notify_otp_cb)
+                lc_res = await self._search_order_lensacore(client, clean_q, notify_otp_cb, allowed_stos=allowed_stos)
                 if lc_res is not None:
                     self._save_cookies_from_client(client)
                     self.session_active = True
