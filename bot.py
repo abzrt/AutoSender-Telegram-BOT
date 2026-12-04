@@ -4375,7 +4375,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 reply_markup=InlineKeyboardMarkup(
                     [
                         [
-                            InlineKeyboardButton("✅ Assign / Reassign (Ganti teknisi)", callback_data="ops:confirm:Ganti teknisi"),
+                            InlineKeyboardButton("✅ Assign / Reassign (Assign)", callback_data="ops:confirm:Assign"),
                         ],
                         [
                             InlineKeyboardButton("✍️ Ketik Alasan Lain", callback_data="ops:reason"),
@@ -4397,11 +4397,11 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     reply_markup=build_back_menu_keyboard(),
                 )
                 return
-            reason_text = data.split(":", 2)[2].strip() or "Ganti teknisi"
+            reason_text = data.split(":", 2)[2].strip() or "Assign"
             await query.edit_message_text(
                 f"⏳ <b>Menugaskan</b> <code>{html.escape(str(sess.get('query') or ''))}</code> "
                 f"ke <b>{html.escape(chosen['label'])}</b>\n"
-                f"📝 Alasan: <code>{html.escape(reason_text)}</code>...",
+                f"📝 Alasan Reassign : <code>{html.escape(reason_text)}</code>...",
                 parse_mode="HTML",
             )
             _spawn_ops_assign_task(
@@ -6698,7 +6698,7 @@ def _spawn_ops_assign_task(
     tech_label: str,
     *,
     origin: str = "prov",
-    reason: str = "Ganti teknisi",
+    reason: str = "Assign",
 ) -> None:
     """Jalankan Assign / Reassign Lensa Ops (Lensa Core w_dispatch_list / fallback reassign-manual) di background."""
     config: BotConfig = context.bot_data["config"]
@@ -6710,7 +6710,7 @@ def _spawn_ops_assign_task(
     async def _run() -> None:
         back_cb = "menu:assurance" if origin == "assur" else "menu:provisioning"
         back_lbl = "⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning"
-        clean_reason = (reason or "Ganti teknisi").strip()[:500] or "Ganti teknisi"
+        clean_reason = (reason or "Assign").strip()[:500] or "Assign"
         try:
             res = await worker.assign_order(order_data, tech_nik, _notify_otp, reason=clean_reason)
             resp_preview = str(res.get("response") or "Berhasil di-assign").strip()
@@ -6721,7 +6721,7 @@ def _spawn_ops_assign_task(
                 f"📋 Order: <code>{html.escape(query_text)}</code>\n"
                 f"🏢 STO: <code>{html.escape(sto or '-')}</code>\n"
                 f"👷 Teknisi: <b>{html.escape(tech_label)}</b> (<code>{html.escape(tech_nik)}</code>)\n"
-                f"📝 Alasan: <code>{html.escape(clean_reason)}</code>\n"
+                f"📝 Alasan Reassign : <code>{html.escape(clean_reason)}</code>\n"
                 f"📌 Respon: <code>{html.escape(resp_preview)}</code>"
             )
             markup = InlineKeyboardMarkup(
@@ -6901,7 +6901,7 @@ async def ops_receive_reason(update: Update, context: ContextTypes.DEFAULT_TYPE)
     status_msg = await update.message.reply_html(
         f"⏳ <b>Menugaskan</b> <code>{html.escape(str(sess.get('query') or ''))}</code> "
         f"ke <b>{html.escape(chosen['label'])}</b>\n"
-        f"📝 Alasan: <code>{html.escape(reason_text)}</code>..."
+        f"📝 Alasan Reassign : <code>{html.escape(reason_text)}</code>..."
     )
     _spawn_ops_assign_task(
         context,
