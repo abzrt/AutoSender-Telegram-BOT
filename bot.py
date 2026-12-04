@@ -1874,6 +1874,29 @@ def get_tech_user(update: Update, config: BotConfig) -> dict[str, str] | None:
     return techs.get(str(user.id))
 
 
+def get_tech_commands(division: str = "") -> list[BotCommand]:
+    """Daftar command Telegram sederhana khusus teknisi sesuai divisinya."""
+    div = str(division or "").strip().upper()
+    assign_desc = (
+        "Assign WO / AO / SC (Lensa Ops)"
+        if div == "PROVISIONING"
+        else "Assign INC (Lensa Ops)"
+    )
+    return [
+        BotCommand("menu", "Buka menu teknisi"),
+        BotCommand("assign", assign_desc),
+        BotCommand("ukuront", "Ukur ONT via I-Booster"),
+        BotCommand("restartont", "Restart ONT via I-Booster"),
+        BotCommand("cancel", "Batalkan proses saat ini"),
+    ]
+
+
+def _is_tech_chat(chat_id: int, config: BotConfig, bot_data: dict[str, Any] | None = None) -> bool:
+    return (int(chat_id) not in get_all_admin_ids(config, bot_data)) and (
+        str(chat_id) in load_tech_users(config.schedules_file.parent)
+    )
+
+
 def is_tech_allowed(update: Update, config: BotConfig, bot_data: dict[str, Any] | None = None) -> bool:
     return is_admin(update, config, bot_data) or (get_tech_user(update, config) is not None)
 
@@ -4718,6 +4741,13 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             "approved_at": datetime.now(config.tzinfo).isoformat(timespec="seconds"),
         }
         save_tech_users(state_dir, techs)
+        try:
+            await context.bot.set_my_commands(
+                get_tech_commands(techs[uid_app].get("division") or ""),
+                scope=BotCommandScopeChat(chat_id=int(uid_app)),
+            )
+        except Exception:
+            pass
         try:
             await context.bot.send_message(
                 chat_id=int(uid_app),
@@ -7977,8 +8007,11 @@ def _spawn_ont_task(
             rows.append(
                 [InlineKeyboardButton("📶 Ukur / Restart ONT Lain", callback_data="prov:ont:ukur")]
             )
+            is_tech_chat = _is_tech_chat(chat_id, config, context.bot_data)
             rows.append(
-                [
+                [InlineKeyboardButton("⬅️ Menu Teknisi", callback_data="menu:home")]
+                if is_tech_chat
+                else [
                     InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
                     InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
                 ]
@@ -7993,18 +8026,22 @@ def _spawn_ont_task(
                 f"❌ <b>Gagal {'Restart' if do_reboot else 'Ukur'} ONT</b> "
                 f"(<code>{html.escape(no_internet)}</code>):\n<code>{html.escape(str(exc))}</code>"
             )
+            is_tech_chat = _is_tech_chat(chat_id, config, context.bot_data)
+            err_rows = (
+                [[InlineKeyboardButton("⬅️ Menu Teknisi", callback_data="menu:home")]]
+                if is_tech_chat
+                else [
+                    [
+                        InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
+                        InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                    ]
+                ]
+            )
             try:
                 await status_msg.edit_text(
                     err_html,
                     parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup(
-                        [
-                            [
-                                InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
-                                InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
-                            ]
-                        ]
-                    ),
+                    reply_markup=InlineKeyboardMarkup(err_rows),
                 )
             except TelegramError:
                 await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
@@ -8375,7 +8412,7 @@ def _spawn_ops_search_task(
                 f"❌ <b>Gagal mencari order di Lensa Ops</b> (<code>{html.escape(query_text)}</code>):\n"
                 f"<code>{html.escape(str(exc))}</code>"
             )
-            back_cb = "menu:assurance" if origin == "assur" else "menu:provisioning"
+            back_cb = "menu:home" if is_tech_only else ("menu:assurance" if origin == "assur" else "menu:provisioning")
             try:
                 await status_msg.edit_text(
                     err_html,
@@ -8416,8 +8453,9 @@ def _spawn_ops_assign_task(
         await context.bot.send_message(chat_id=chat_id, text=msg_html, parse_mode="HTML")
 
     async def _run() -> None:
-        back_cb = "menu:assurance" if origin == "assur" else "menu:provisioning"
-        back_lbl = "⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning"
+        is_tech_chat = _is_tech_chat(chat_id, config, context.bot_data)
+        back_cb = "menu:home" if is_tech_chat else ("menu:assurance" if origin == "assur" else "menu:provisioning")
+        back_lbl = "⬅️ Menu Teknisi" if is_tech_chat else ("⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning")
         clean_reason = (reason or "Assign").strip()[:500] or "Assign"
         try:
             res = await worker.assign_order(order_data, tech_nik, _notify_otp, reason=clean_reason)
@@ -9039,6 +9077,13 @@ async def tech_reg_div(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     )
     for aid in sorted(admin_ids):
         try:
+            await context.bot.set_my_commands(
+                get_tech_commands(techs[uid_app].get("division") or ""),
+                scope=BotCommandScopeChat(chat_id=int(uid_app)),
+            )
+        except Exception:
+            pass
+        try:
             await context.bot.send_message(chat_id=aid, text=notify_html, parse_mode="HTML", reply_markup=notify_kb)
         except Exception as exc:
             logger.warning("Gagal kirim notif verifikasi ke admin %s: %s", aid, exc)
@@ -9279,13 +9324,7 @@ async def post_init(application: Application) -> None:
     application.bot_data["known_members"] = known_members
     application.bot_data["tag_presets"] = tag_presets
 
-    tech_commands = [
-        BotCommand("menu", "Buka menu teknisi"),
-        BotCommand("assign", "Assign order (WO/AO/SC/INC) via Lensa Ops"),
-        BotCommand("ukuront", "Ukur ONT via I-Booster (Lensa)"),
-        BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
-        BotCommand("cancel", "Batalkan proses saat ini"),
-    ]
+    tech_commands = get_tech_commands()
     admin_commands = [
         BotCommand("menu", "Buka menu utama interaktif"),
         BotCommand("wo", "Ambil SS HD Workorder (WONUM / No AO / No SC)"),
@@ -9314,6 +9353,16 @@ async def post_init(application: Application) -> None:
             await application.bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=aid))
         except Exception as exc:
             logger.debug("Gagal set command scope admin %s: %s", aid, exc)
+    for t_uid, t_info in load_tech_users(config.schedules_file.parent).items():
+        try:
+            t_id = int(t_uid)
+            if t_id not in all_admins:
+                await application.bot.set_my_commands(
+                    get_tech_commands(t_info.get("division") or ""),
+                    scope=BotCommandScopeChat(chat_id=t_id),
+                )
+        except Exception as exc:
+            logger.debug("Gagal set command scope teknisi %s: %s", t_uid, exc)
     logger.info(
         "Bot siap, menu perintah terdaftar, admin=%s, scheduler berjalan (timezone=%s).",
         sorted(all_admins) if all_admins else "TERBUKA",
