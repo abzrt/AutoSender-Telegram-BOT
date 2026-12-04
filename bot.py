@@ -119,7 +119,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     TECH_REG_NIK,
     TECH_REG_STO,
     TECH_REG_DIV,
-) = range(29)
+    OPS_STATUS_QUERY,
+) = range(30)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -261,6 +262,7 @@ def build_provisioning_menu_keyboard() -> InlineKeyboardMarkup:
         [
             [InlineKeyboardButton("📱 ADING Mobile & Web (Auto-Dispatch)", callback_data="menu:ading")],
             [InlineKeyboardButton("👷 Assign WO / AO / SC (Lensa Ops)", callback_data="ops:assign:prov")],
+            [InlineKeyboardButton("🔍 Cek Status Order (WO/AO/SC)", callback_data="ops:status:prov")],
             [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:provisioning:0")],
             [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
             [InlineKeyboardButton("📋 List PSB Hari Ini", callback_data="prov:psblist")],
@@ -314,6 +316,7 @@ def build_assurance_menu_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("📊 List Closing Tiket", callback_data="assur:closing")],
             [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:assurance:0")],
             [InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur")],
+            [InlineKeyboardButton("🔍 Cek Status Tiket (INC)", callback_data="ops:status:assur")],
             [
                 InlineKeyboardButton("✨ Buat Jadwal Assurance", callback_data="custom:new"),
                 InlineKeyboardButton("📋 Jadwal Assurance", callback_data="menu:list:assurance"),
@@ -1862,14 +1865,13 @@ def get_tech_user(update: Update, config: BotConfig) -> dict[str, str] | None:
 def get_tech_commands(division: str = "") -> list[BotCommand]:
     """Daftar command Telegram sederhana khusus teknisi sesuai divisinya."""
     div = str(division or "").strip().upper()
-    assign_desc = (
-        "Assign WO / AO / SC (Lensa Ops)"
-        if div == "PROVISIONING"
-        else "Assign INC (Lensa Ops)"
-    )
+    is_prov = div == "PROVISIONING"
+    assign_desc = "Assign WO / AO / SC (Lensa Ops)" if is_prov else "Assign INC (Lensa Ops)"
+    cek_desc = "Cek status WO / AO / SC (Lensa Ops)" if is_prov else "Cek status tiket INC (Lensa Ops)"
     return [
         BotCommand("menu", "Buka menu teknisi"),
         BotCommand("assign", assign_desc),
+        BotCommand("cek", cek_desc),
         BotCommand("ukuront", "Ukur ONT via I-Booster"),
         BotCommand("restartont", "Restart ONT via I-Booster"),
         BotCommand("cancel", "Batalkan proses saat ini"),
@@ -1889,14 +1891,21 @@ def is_tech_allowed(update: Update, config: BotConfig, bot_data: dict[str, Any] 
 def build_tech_menu_keyboard(tech_info: dict[str, str] | None = None) -> InlineKeyboardMarkup:
     """Menu terkunci khusus Teknisi (Assurance/Maintenance -> Assign INC; Provisioning -> Assign WO/AO/SC)."""
     div = str((tech_info or {}).get("division") or "").upper()
+    is_prov = div == "PROVISIONING"
     assign_btn = (
         InlineKeyboardButton("👷 Assign WO / AO / SC (Lensa Ops)", callback_data="ops:assign:prov")
-        if div == "PROVISIONING"
+        if is_prov
         else InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur")
+    )
+    cek_btn = (
+        InlineKeyboardButton("🔍 Cek Status Order (WO/AO/SC)", callback_data="ops:status:prov")
+        if is_prov
+        else InlineKeyboardButton("🔍 Cek Status Tiket (INC)", callback_data="ops:status:assur")
     )
     return InlineKeyboardMarkup(
         [
             [assign_btn],
+            [cek_btn],
             [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
         ]
     )
@@ -4663,7 +4672,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         data == "menu:home"
         or data.startswith("prov:ont:doreboot:")
         or data.startswith("ops:page:")
-        or data in ("ops:resetfilter", "ops:backpicker", "sto:frompicker")
+        or data in ("ops:resetfilter", "ops:backpicker", "ops:statusref", "sto:frompicker")
         or data.startswith("ops:pick:")
         or data.startswith("ops:confirm:")
         or data.startswith("sto:tog:")
@@ -4851,6 +4860,30 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         except BadRequest as exc:
             if "Message is not modified" not in str(exc):
                 raise
+        return
+
+    if data == "ops:statusref":
+        chat = update.effective_chat
+        if chat:
+            last = (context.bot_data.get("ops_status_last") or {}).get(chat.id)
+            if not last or not last.get("query"):
+                await query.edit_message_text(
+                    "Sesi cek status sudah berakhir. Gunakan /cek lagi.",
+                    reply_markup=build_back_menu_keyboard(),
+                )
+                return
+            await query.edit_message_text(
+                f"⏳ <b>Memperbarui status</b> <code>{html.escape(last['query'])}</code>...",
+                parse_mode="HTML",
+            )
+            _spawn_ops_status_task(
+                context,
+                chat.id,
+                query.message,
+                last["query"],
+                origin=last.get("origin") or "prov",
+                is_tech_only=bool(last.get("is_tech_only")),
+            )
         return
 
     if data == "ops:backpicker" or data.startswith("ops:page:") or data == "ops:resetfilter":
@@ -8333,6 +8366,215 @@ async def cmd_assign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return ConversationHandler.END
 
 
+def _spawn_ops_status_task(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    status_msg: Any,
+    query_text: str,
+    *,
+    origin: str = "prov",
+    is_tech_only: bool = False,
+) -> None:
+    """Cek status tiket INC / WO / AO / SC di Lensa Ops (read-only) di background."""
+    config: BotConfig = context.bot_data["config"]
+    worker: OpsAssignWorker = context.bot_data.setdefault("ops_worker", OpsAssignWorker(config.schedules_file.parent))
+
+    async def _notify_otp(msg_html: str) -> None:
+        await context.bot.send_message(chat_id=chat_id, text=msg_html, parse_mode="HTML")
+
+    async def _run() -> None:
+        back_cb = "menu:home" if is_tech_only else ("menu:assurance" if origin == "assur" else "menu:provisioning")
+        back_lbl = "⬅️ Menu Teknisi" if is_tech_only else ("⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning")
+        try:
+            try:
+                res = await worker.search_order(query_text, _notify_otp, allowed_stos=AVAILABLE_STOS)
+            except Exception as first_exc:
+                if query_text.upper().startswith(("AO", "SC")):
+                    wfm_worker: WfmFlowWorker | None = context.bot_data.get("wfm_worker")
+                    if wfm_worker is None:
+                        raise first_exc
+                    try:
+                        await status_msg.edit_text(
+                            f"🔄 Mengonversi <code>{html.escape(query_text)}</code> ke nomor WO via WFM FLOW...",
+                            parse_mode="HTML",
+                        )
+                    except TelegramError:
+                        pass
+                    resolved_wo = await wfm_worker.resolve_wonum(query_text, _notify_otp)
+                    res = await worker.search_order(resolved_wo, _notify_otp, allowed_stos=AVAILABLE_STOS)
+                else:
+                    raise first_exc
+
+            resolved_q = str(res.get("query") or query_text)
+            context.bot_data.setdefault("ops_status_last", {})[chat_id] = {
+                "query": resolved_q,
+                "origin": origin,
+                "is_tech_only": is_tech_only,
+            }
+            summary_html = format_ops_order_summary_html(resolved_q, res["order"], res["sto"])
+            nav_rows: list[list[InlineKeyboardButton]] = [
+                [
+                    InlineKeyboardButton("🔄 Refresh Status", callback_data="ops:statusref"),
+                    InlineKeyboardButton("🔍 Cek Lainnya", callback_data=f"ops:status:{origin}"),
+                ],
+                [InlineKeyboardButton(back_lbl, callback_data=back_cb)]
+                if is_tech_only
+                else [
+                    InlineKeyboardButton(back_lbl, callback_data=back_cb),
+                    InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                ],
+            ]
+            await status_msg.edit_text(summary_html, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(nav_rows))
+        except Exception as exc:
+            err_html = (
+                f"❌ <b>Gagal cek status</b> (<code>{html.escape(query_text)}</code>):\n"
+                f"<code>{html.escape(str(exc))}</code>"
+            )
+            try:
+                await status_msg.edit_text(
+                    err_html,
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("🔄 Coba Lagi", callback_data=f"ops:status:{origin}"),
+                                InlineKeyboardButton(back_lbl, callback_data=back_cb),
+                            ]
+                        ]
+                    ),
+                )
+            except TelegramError:
+                await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
+
+    asyncio.create_task(_run())
+
+
+async def ops_status_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Mulai alur Cek Status Tiket INC / WO / AO / SC (read-only)."""
+    query = update.callback_query
+    if not query or not query.data:
+        return ConversationHandler.END
+    config: BotConfig = context.bot_data["config"]
+    if not is_tech_allowed(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+    tech_info = get_tech_user(update, config) or {}
+    tech_only = not is_admin(update, config, context.bot_data)
+    is_prov_tech = tech_only and (tech_info.get("division") == "PROVISIONING")
+    if tech_only and query.data.endswith(":prov") and not is_prov_tech:
+        await deny_access(update)
+        return ConversationHandler.END
+    await query.answer()
+
+    origin = ("prov" if is_prov_tech else "assur") if tech_only else ("assur" if query.data.endswith(":assur") else "prov")
+    context.user_data["ops_status_origin"] = origin
+    if origin == "prov":
+        prompt_txt = (
+            "<b>🔍 Cek Status Order Provisioning</b>\n\n"
+            "Ketik nomor <b>WO</b>, <b>AO</b>, atau <b>SC</b> "
+            "(contoh: <code>WO069272106</code>, <code>AO...</code>, <code>SC...</code>):"
+        )
+    else:
+        prompt_txt = (
+            "<b>🔍 Cek Status Tiket Assurance</b>\n\n"
+            "Ketik nomor <b>INC</b> (contoh: <code>INC55411910</code>):"
+        )
+    await query.edit_message_text(prompt_txt, parse_mode="HTML", reply_markup=build_cancel_keyboard())
+    return OPS_STATUS_QUERY
+
+
+async def ops_status_receive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_chat:
+        return OPS_STATUS_QUERY
+    config: BotConfig = context.bot_data["config"]
+    if not is_tech_allowed(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+
+    raw_q = update.message.text.strip().split()[0]
+    q_up = raw_q.upper()
+    query_text = raw_q if q_up.startswith(("AO", "SC")) else q_up
+    tech_only = not is_admin(update, config, context.bot_data)
+    tech_info = get_tech_user(update, config) or {}
+    tech_div = str(tech_info.get("division") or "").upper()
+    if tech_only:
+        if tech_div == "PROVISIONING" and not q_up.startswith(("WO", "AO", "SC")):
+            await update.message.reply_html(
+                "⛔ Cek status Provisioning hanya untuk nomor <b>WO / AO / SC</b>.",
+                reply_markup=build_cancel_keyboard(),
+            )
+            return OPS_STATUS_QUERY
+        if tech_div != "PROVISIONING" and not q_up.startswith("INC"):
+            await update.message.reply_html(
+                "⛔ Cek status hanya untuk tiket <b>INC</b> (contoh: <code>INC55411910</code>).",
+                reply_markup=build_cancel_keyboard(),
+            )
+            return OPS_STATUS_QUERY
+    origin = ("prov" if tech_div == "PROVISIONING" else "assur") if tech_only else str(
+        context.user_data.pop("ops_status_origin", "assur" if q_up.startswith("INC") else "prov")
+    )
+    status_msg = await update.message.reply_html(
+        f"⏳ <b>Mengecek status</b> <code>{html.escape(query_text)}</code> di Lensa Ops..."
+    )
+    _spawn_ops_status_task(
+        context,
+        update.effective_chat.id,
+        status_msg,
+        query_text,
+        origin=origin,
+        is_tech_only=tech_only,
+    )
+    return ConversationHandler.END
+
+
+async def cmd_cek(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Perintah cepat: /cek [INC / WO / AO / SC] untuk melihat status order di Lensa Ops."""
+    if not update.message or not update.effective_chat:
+        return ConversationHandler.END
+    config: BotConfig = context.bot_data["config"]
+    if not is_tech_allowed(update, config, context.bot_data):
+        await deny_access(update, state_dir=config.schedules_file.parent)
+        return ConversationHandler.END
+    args = context.args or []
+    tech_only = not is_admin(update, config, context.bot_data)
+    tech_info = get_tech_user(update, config) or {}
+    tech_div = str(tech_info.get("division") or "").upper()
+    if not args:
+        context.user_data.pop("ops_status_origin", None)
+        if tech_only and tech_div == "PROVISIONING":
+            txt = "<b>🔍 Cek Status Order Provisioning</b>\n\nKetik nomor <b>WO</b>, <b>AO</b>, atau <b>SC</b>:"
+        elif tech_only:
+            txt = "<b>🔍 Cek Status Tiket Assurance</b>\n\nKetik nomor <b>INC</b> (contoh: <code>INC55411910</code>):"
+        else:
+            txt = "<b>🔍 Cek Status Tiket / Order</b>\n\nKetik nomor <b>INC</b>, <b>WO</b>, <b>AO</b>, atau <b>SC</b>:"
+        await update.message.reply_html(txt, reply_markup=build_cancel_keyboard())
+        return OPS_STATUS_QUERY
+
+    raw_q = args[0].strip()
+    q_up = raw_q.upper()
+    query_text = raw_q if q_up.startswith(("AO", "SC")) else q_up
+    if tech_only:
+        if tech_div == "PROVISIONING" and not q_up.startswith(("WO", "AO", "SC")):
+            await update.message.reply_html("⛔ Cek status Provisioning hanya untuk nomor <b>WO / AO / SC</b>.")
+            return ConversationHandler.END
+        if tech_div != "PROVISIONING" and not q_up.startswith("INC"):
+            await update.message.reply_html("⛔ Cek status hanya untuk tiket <b>INC</b> (contoh: <code>/cek INC55411910</code>).")
+            return ConversationHandler.END
+    origin = ("prov" if tech_div == "PROVISIONING" else "assur") if tech_only else ("assur" if q_up.startswith("INC") else "prov")
+    status_msg = await update.message.reply_html(
+        f"⏳ <b>Mengecek status</b> <code>{html.escape(query_text)}</code> di Lensa Ops..."
+    )
+    _spawn_ops_status_task(
+        context,
+        update.effective_chat.id,
+        status_msg,
+        query_text,
+        origin=origin,
+        is_tech_only=tech_only,
+    )
+    return ConversationHandler.END
+
+
 async def tech_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     if not query:
@@ -8897,6 +9139,7 @@ async def post_init(application: Application) -> None:
         BotCommand("menu", "Buka menu utama interaktif"),
         BotCommand("wo", "Ambil SS HD Workorder (WONUM / No AO / No SC)"),
         BotCommand("assign", "Assign WO Provisioning / INC Assurance (Lensa Ops)"),
+        BotCommand("cek", "Cek status tiket INC / WO / AO / SC (Lensa Ops)"),
         BotCommand("sto", "Filter STO aktif (NNK, SNY, MLN, TPE)"),
         BotCommand("checklist", "Checklist hasil pekerjaan (Prov/Assur/Maint)"),
         BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
@@ -9019,9 +9262,11 @@ def main() -> None:
             CommandHandler(["restartont", "rebootont"], cmd_restartont),
             CommandHandler(["ukuront", "ukur"], cmd_ukuront),
             CallbackQueryHandler(ops_assign_start, pattern=r"^ops:assign:(prov|assur)$"),
+            CallbackQueryHandler(ops_status_start, pattern=r"^ops:status:(prov|assur)$"),
             CallbackQueryHandler(ops_filter_start, pattern=r"^ops:filter$"),
             CallbackQueryHandler(ops_reason_start, pattern=r"^ops:reason$"),
             CommandHandler(["assign", "reassign"], cmd_assign),
+            CommandHandler(["cek", "status"], cmd_cek),
             CommandHandler(["wo", "ao", "sc"], cmd_wo),
             CallbackQueryHandler(chk_add_start, pattern=r"^chk:add:(provisioning|assurance|maintenance)$"),
             CallbackQueryHandler(tech_add_start, pattern=r"^tech:add$"),
@@ -9120,6 +9365,9 @@ def main() -> None:
             OPS_ASK_QUERY: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, ops_receive_query),
             ],
+            OPS_STATUS_QUERY: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, ops_status_receive),
+            ],
             OPS_FILTER_TECH: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, ops_receive_filter),
             ],
@@ -9155,7 +9403,7 @@ def main() -> None:
             CommandHandler(["start", "help", "menu"], wiz_fallback_menu),
             CallbackQueryHandler(
                 wiz_fallback_callback,
-                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:add$)tech:|(?!techreg:)techreg:)",
+                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|status:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:add$)tech:|(?!techreg:)techreg:)",
             ),
         ],
         allow_reentry=True,
