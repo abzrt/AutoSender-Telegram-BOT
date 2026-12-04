@@ -31,7 +31,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from telegram import Bot, BotCommand, ChatMember, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import Bot, BotCommand, BotCommandScopeChat, ChatMember, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest, ChatMigrated, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
@@ -9279,30 +9279,41 @@ async def post_init(application: Application) -> None:
     application.bot_data["known_members"] = known_members
     application.bot_data["tag_presets"] = tag_presets
 
-    await application.bot.set_my_commands(
-        [
-            BotCommand("menu", "Buka menu utama interaktif"),
-            BotCommand("wo", "Ambil SS HD Workorder (WONUM / No AO / No SC)"),
-            BotCommand("assign", "Assign WO Provisioning / INC Assurance (Lensa Ops)"),
-            BotCommand("sto", "Filter STO aktif (NNK, SNY, MLN, TPE)"),
-            BotCommand("checklist", "Checklist hasil pekerjaan (Prov/Assur/Maint)"),
-            BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
-            BotCommand("ukuront", "Ukur ONT via I-Booster (Lensa)"),
-            BotCommand("listpsb", "Lihat List PSB Harian Provisioning"),
-            BotCommand("listclosing", "Lihat List Closing Tiket Assurance"),
-            BotCommand("targets", "Kelola ID Grup/User/Channel"),
-            BotCommand("presets", "Kelola preset tim/shift tag"),
-            BotCommand("history", "Lihat riwayat pengiriman"),
-            BotCommand("backup", "Backup file konfigurasi"),
-            BotCommand("restore", "Restore file JSON backup"),
-            BotCommand("admin", "Kelola daftar admin bot"),
-            BotCommand("schedule", "Buat jadwal pesan cepat"),
-            BotCommand("list", "Lihat daftar jadwal"),
-            BotCommand("chatid", "Cek Chat ID saat ini"),
-            BotCommand("cancel", "Batalkan proses saat ini"),
-        ]
-    )
+    tech_commands = [
+        BotCommand("menu", "Buka menu teknisi"),
+        BotCommand("assign", "Assign order (WO/AO/SC/INC) via Lensa Ops"),
+        BotCommand("ukuront", "Ukur ONT via I-Booster (Lensa)"),
+        BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
+        BotCommand("cancel", "Batalkan proses saat ini"),
+    ]
+    admin_commands = [
+        BotCommand("menu", "Buka menu utama interaktif"),
+        BotCommand("wo", "Ambil SS HD Workorder (WONUM / No AO / No SC)"),
+        BotCommand("assign", "Assign WO Provisioning / INC Assurance (Lensa Ops)"),
+        BotCommand("sto", "Filter STO aktif (NNK, SNY, MLN, TPE)"),
+        BotCommand("checklist", "Checklist hasil pekerjaan (Prov/Assur/Maint)"),
+        BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
+        BotCommand("ukuront", "Ukur ONT via I-Booster (Lensa)"),
+        BotCommand("listpsb", "Lihat List PSB Harian Provisioning"),
+        BotCommand("listclosing", "Lihat List Closing Tiket Assurance"),
+        BotCommand("targets", "Kelola ID Grup/User/Channel"),
+        BotCommand("presets", "Kelola preset tim/shift tag"),
+        BotCommand("history", "Lihat riwayat pengiriman"),
+        BotCommand("backup", "Backup file konfigurasi"),
+        BotCommand("restore", "Restore file JSON backup"),
+        BotCommand("admin", "Kelola daftar admin bot"),
+        BotCommand("schedule", "Buat jadwal pesan cepat"),
+        BotCommand("list", "Lihat daftar jadwal"),
+        BotCommand("chatid", "Cek Chat ID saat ini"),
+        BotCommand("cancel", "Batalkan proses saat ini"),
+    ]
+    await application.bot.set_my_commands(tech_commands)
     all_admins = get_all_admin_ids(config, application.bot_data)
+    for aid in all_admins:
+        try:
+            await application.bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=aid))
+        except Exception as exc:
+            logger.debug("Gagal set command scope admin %s: %s", aid, exc)
     logger.info(
         "Bot siap, menu perintah terdaftar, admin=%s, scheduler berjalan (timezone=%s).",
         sorted(all_admins) if all_admins else "TERBUKA",
