@@ -4486,6 +4486,21 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise
         return
 
+    if data.startswith("chk:ltog:"):
+        parts = data.split(":")
+        division = parts[2] if len(parts) > 2 else "provisioning"
+        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+        field = parts[5] if len(parts) > 5 else "done_progress"
+        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
+        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
+        try:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
+        return
+
     if data.startswith("chk:tog:"):
         parts = data.split(":")
         division = parts[2] if len(parts) > 2 else "provisioning"
@@ -4657,6 +4672,21 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         division = parts[2] if len(parts) > 2 else "provisioning"
         idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
         text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
+        try:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
+        return
+
+    if data.startswith("chk:ltog:"):
+        parts = data.split(":")
+        division = parts[2] if len(parts) > 2 else "provisioning"
+        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+        field = parts[5] if len(parts) > 5 else "done_progress"
+        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
+        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
         try:
             await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
         except BadRequest as exc:
@@ -4856,6 +4886,21 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise
         return
 
+    if data.startswith("chk:ltog:"):
+        parts = data.split(":")
+        division = parts[2] if len(parts) > 2 else "provisioning"
+        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+        field = parts[5] if len(parts) > 5 else "done_progress"
+        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
+        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
+        try:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
+        return
+
     if data.startswith("chk:tog:"):
         parts = data.split(":")
         division = parts[2] if len(parts) > 2 else "provisioning"
@@ -5023,6 +5068,21 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise
         return
 
+    if data.startswith("chk:ltog:"):
+        parts = data.split(":")
+        division = parts[2] if len(parts) > 2 else "provisioning"
+        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+        field = parts[5] if len(parts) > 5 else "done_progress"
+        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
+        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
+        try:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
+        return
+
     if data.startswith("chk:tog:"):
         parts = data.split(":")
         division = parts[2] if len(parts) > 2 else "provisioning"
@@ -5153,6 +5213,21 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         division = parts[2] if len(parts) > 2 else "provisioning"
         idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
         text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
+        try:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
+        return
+
+    if data.startswith("chk:ltog:"):
+        parts = data.split(":")
+        division = parts[2] if len(parts) > 2 else "provisioning"
+        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+        field = parts[5] if len(parts) > 5 else "done_progress"
+        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
+        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
         try:
             await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
         except BadRequest as exc:
@@ -5320,6 +5395,21 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         division = parts[2] if len(parts) > 2 else "provisioning"
         idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
         text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
+        try:
+            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
+        return
+
+    if data.startswith("chk:ltog:"):
+        parts = data.split(":")
+        division = parts[2] if len(parts) > 2 else "provisioning"
+        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+        field = parts[5] if len(parts) > 5 else "done_progress"
+        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
+        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
         try:
             await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
         except BadRequest as exc:
@@ -6445,7 +6535,7 @@ def render_checklist_list_view(
     div = _normalize_checklist_division(division)
     now_dt = datetime.now(tz)
     items = sync_checklist_orders(state_dir, tz, div, date_key=now_dt.strftime("%Y-%m-%d"))
-    per_page = 8
+    per_page = 5
     total = len(items)
     max_page = max(0, (total - 1) // per_page) if total else 0
     page = max(0, min(page, max_page))
@@ -6460,34 +6550,52 @@ def render_checklist_list_view(
     if not items:
         lines.append("<i>Belum ada order masuk hari ini. Klik ➕ Tambah Order untuk menambahkan manual.</i>")
     else:
+        grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
         for idx, it in chunk:
-            oid = str(it.get("order_id") or "-")
-            cust = str(it.get("customer") or "").strip()
-            tech = str(it.get("tech") or "").strip()
-            area = str(it.get("area") or "").strip()
-            extra = f" — {cust}" if cust and cust.upper() != oid.upper() else ""
-            meta_parts: list[str] = []
-            if div == "provisioning":
-                meta_parts.append(f"👷 Teknisi: {tech or '-'}")
-            elif div == "assurance":
-                if area:
-                    meta_parts.append(f"📍 Area: {area}")
-                if tech:
-                    meta_parts.append(f"👷 {tech}")
+            if div == "assurance":
+                grp = str(it.get("area") or "AREA LAINNYA").strip()
+            elif div == "provisioning":
+                grp = str(it.get("tech") or "TEKNISI LAINNYA").strip()
             else:
-                if tech:
-                    meta_parts.append(f"👷 {tech}")
-                if area:
-                    meta_parts.append(f"📍 {area}")
-            meta_line = f"\n   {' • '.join(html.escape(m) for m in meta_parts)}" if meta_parts else ""
-            flags = "  |  ".join(
-                f"{'☑️' if it.get(k) else '⬜'} {lbl}" for k, lbl in CHECKLIST_OPTIONS
-            )
-            done_cnt = sum(1 for k, _ in CHECKLIST_OPTIONS if it.get(k))
-            lines.append(f"<b>{idx + 1}. {html.escape(oid)}</b>{html.escape(extra)}{meta_line}\n   {flags}")
-            btn_lbl = f"{idx + 1}. {oid[:18]}" + (f" ({tech[:10]})" if div == "provisioning" and tech else (f" ({area[-6:]})" if div == "assurance" and area else "")) + f" • {done_cnt}/3" + (" ✅" if done_cnt == 3 else "")
-            buttons.append([InlineKeyboardButton(btn_lbl, callback_data=f"chk:open:{div}:{idx}")])
-        lines.append("\n<i>Pilih order di bawah untuk ubah status checklist:</i>")
+                grp = str(it.get("area") or it.get("tech") or "MAINTENANCE").strip()
+            grouped.setdefault(grp, []).append((idx, it))
+
+        for grp_name, grp_items in grouped.items():
+            lines.append(f"<b>═══ {html.escape(grp_name)} ({len(grp_items)}) ═══</b>")
+            for idx, it in grp_items:
+                oid = str(it.get("order_id") or "-")
+                cust = str(it.get("customer") or "").strip()
+                extra = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
+                flags = " | ".join(
+                    f"{'☑️' if it.get(k) else '⬜'} {lbl}" for k, lbl in CHECKLIST_OPTIONS
+                )
+                lines.append(f"  <b>{idx + 1}. {html.escape(oid)}</b>{html.escape(extra)}\n     {flags}")
+                all_done = all(bool(it.get(k)) for k, _ in CHECKLIST_OPTIONS)
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            f"{idx + 1}. {oid[:22]} {'✅' if all_done else '🚀'}",
+                            callback_data=f"chk:ltog:{div}:{page}:{idx}:all",
+                        )
+                    ]
+                )
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            f"{'✅' if it.get('done_progress') else '⬜'} Done Progress",
+                            callback_data=f"chk:ltog:{div}:{page}:{idx}:done_progress",
+                        ),
+                        InlineKeyboardButton(
+                            f"{'✅' if it.get('tech_closed') else '⬜'} Tech Closed",
+                            callback_data=f"chk:ltog:{div}:{page}:{idx}:tech_closed",
+                        ),
+                        InlineKeyboardButton(
+                            f"{'✅' if it.get('scc') else '⬜'} SCC",
+                            callback_data=f"chk:ltog:{div}:{page}:{idx}:scc",
+                        ),
+                    ]
+                )
+        lines.append("\n<i>Klik langsung tombol ceklist di bawah (tanpa buka menu baru):</i>")
 
     nav_row: list[InlineKeyboardButton] = []
     if page > 0:
@@ -6592,27 +6700,26 @@ def format_checklist_recap_text(state_dir: Path, tz: Any, division: str) -> str:
     ]
     if not items:
         lines.append("(Belum ada order)")
+    grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     for idx, it in enumerate(items, start=1):
-        oid = str(it.get("order_id") or "-")
-        cust = str(it.get("customer") or "").strip()
-        tech = str(it.get("tech") or "").strip()
-        area = str(it.get("area") or "").strip()
-        info = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
-        if div == "provisioning":
-            info += f" | Teknisi: {tech or '-'}"
-        elif div == "assurance":
-            if area:
-                info += f" | Area: {area}"
-            if tech:
-                info += f" | Teknisi: {tech}"
+        if div == "assurance":
+            grp = str(it.get("area") or "AREA LAINNYA").strip()
+        elif div == "provisioning":
+            grp = str(it.get("tech") or "TEKNISI LAINNYA").strip()
         else:
-            if tech:
-                info += f" | Teknisi: {tech}"
-            if area:
-                info += f" | Area: {area}"
-        flags = " ".join(f"[{'✅' if it.get(k) else '⬜'} {lbl}]" for k, lbl in CHECKLIST_OPTIONS)
-        lines.append(f"{idx}. {oid}{info}\n   {flags}")
-    return "\n".join(lines)
+            grp = str(it.get("area") or it.get("tech") or "MAINTENANCE").strip()
+        grouped.setdefault(grp, []).append((idx, it))
+
+    for grp_name, grp_items in grouped.items():
+        lines.append(f"═══ {grp_name} ({len(grp_items)}) ═══")
+        for idx, it in grp_items:
+            oid = str(it.get("order_id") or "-")
+            cust = str(it.get("customer") or "").strip()
+            info = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
+            flags = " ".join(f"[{'✅' if it.get(k) else '⬜'} {lbl}]" for k, lbl in CHECKLIST_OPTIONS)
+            lines.append(f"  {idx}. {oid}{info}\n     {flags}")
+        lines.append("")
+    return "\n".join(lines).rstrip()
 
 
 async def sync_psb_list_from_channels(
