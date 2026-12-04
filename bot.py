@@ -4099,16 +4099,27 @@ async def edit_save_time_text(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def wiz_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.pop("wiz", None)
     context.user_data.pop("edit_job_id", None)
+    context.user_data.pop("tech_reg", None)
+    config: BotConfig | None = context.bot_data.get("config")
+    if config and not is_admin(update, config, context.bot_data):
+        tech_info = get_tech_user(update, config)
+        kb = (
+            build_tech_menu_keyboard(tech_info)
+            if tech_info is not None
+            else InlineKeyboardMarkup([[InlineKeyboardButton("📝 Daftar / Verifikasi Teknisi", callback_data="techreg:start")]])
+        )
+    else:
+        kb = build_main_menu_keyboard()
     if update.callback_query:
         await update.callback_query.answer("Dibatalkan")
         await update.callback_query.edit_message_text(
             "❌ Proses dibatalkan.",
-            reply_markup=build_main_menu_keyboard(),
+            reply_markup=kb,
         )
     elif update.message:
         await update.message.reply_text(
             "❌ Proses dibatalkan.",
-            reply_markup=build_main_menu_keyboard(),
+            reply_markup=kb,
         )
     return ConversationHandler.END
 
