@@ -81,8 +81,15 @@ def extract_sto_from_odp(odp: str) -> str:
     return m.group(1) if m else ""
 
 
-def parse_pt_satu_message(text: str, msg_dt: datetime | None = None) -> dict[str, Any] | None:
-    """Parse pesan TASK ASSIGNED BARU dari grup PT SATU."""
+def parse_pt_satu_message(
+    text: str,
+    msg_dt: datetime | None = None,
+    *,
+    sender_id: str = "",
+    sender_name: str = "",
+    sender_is_bot: bool = False,
+) -> dict[str, Any] | None:
+    """Parse pesan order / laporan WO dari grup TEAM PT 1 NUNUKAN."""
     raw = str(text or "")
     if not raw.strip():
         return None
@@ -124,6 +131,8 @@ def parse_pt_satu_message(text: str, msg_dt: datetime | None = None) -> dict[str
     if tm:
         nama_teknisi = tm.group(1).strip()
         nik = tm.group(2).strip()
+    if not nama_teknisi and sender_name and not sender_is_bot:
+        nama_teknisi = sender_name.strip()
 
     nama_cust = _field(r"Nama\s+(?:Pelanggan|Costumer|Customer)\s*:\s*([^\r\n]+)")
     no_inet = _clean_dash(_field(r"(?:Id\s+Pelanggan|No\.?\s*Internet|Internet)\s*:\s*([^\r\n]+)"))
@@ -131,8 +140,11 @@ def parse_pt_satu_message(text: str, msg_dt: datetime | None = None) -> dict[str
     paket = _clean_dash(_field(r"(?:Package|Paket)\s*:\s*([^\r\n]+)"))
     alamat = _clean_dash(_field(r"Alamat(?:\s+Instalasi)?\s*:\s*([^\r\n]+)"))
     cp = _clean_dash(_field(r"(?:No\.?\s*HP|CP(?:\s+Pelanggan)?|Contact)\s*:\s*([^\r\n]+)"))
-    booking_date = _clean_dash(_field(r"Booking\s+Date\s*:\s*([^\r\n]+)"))
-    status_booking = _clean_dash(_field(r"Status\s+Booking\s*:\s*([^\r\n]+)"))
+    booking_date = _clean_dash(_field(r"(?:Booking\s+Date|Tanggal\s+PI|Tgl\s+PI)\s*:\s*([^\r\n]+)"))
+    status_booking = _clean_dash(_field(r"(?:Status\s+Booking|Status)\s*:\s*([^\r\n]+)"))
+    onu_sn_pt1 = _clean_dash(_field(r"(?:ONU\s*SN|SN\s*ONT|SN)\s*:\s*([^\r\n]+)")).upper()
+    qr_odp_pt1 = _clean_dash(_field(r"QR[\s\-]*(?:Code\s+)?ODP\s*:\s*([^\r\n]+)"))
+    qr_pel_pt1 = _clean_dash(_field(r"QR[\s\-]*(?:Code\s+)?(?:Pelanggan|Dropcore)\s*:\s*([^\r\n]+)"))
 
     if not (wonum or no_order or nama_cust):
         return None
@@ -143,7 +155,7 @@ def parse_pt_satu_message(text: str, msg_dt: datetime | None = None) -> dict[str
         sto = sm.group(1) if sm else ""
 
     tanggal_str = msg_dt.strftime("%d/%m/%Y") if msg_dt else ""
-    type_order = infer_type_order(no_order, paket, raw)
+    type_order = infer_type_order(no_order, paket, raw) if (no_order or paket) else ""
 
     return {
         "tanggal": tanggal_str,
@@ -156,14 +168,16 @@ def parse_pt_satu_message(text: str, msg_dt: datetime | None = None) -> dict[str
         "nama_costumer": nama_cust,
         "alamat_instalasi": alamat,
         "no_internet": no_inet,
-        "onu_sn": "",
+        "onu_sn": onu_sn_pt1,
         "paket": paket,
         "cp_pelanggan": cp,
         "sto": sto,
-        "status": status_booking or "ASSIGNED",
-        "qr_pelanggan": "",
-        "qr_odp": "",
+        "status": status_booking,
+        "qr_pelanggan": qr_pel_pt1,
+        "qr_odp": qr_odp_pt1,
         "_odp": odp,
+        "_sender_id": "" if sender_is_bot else str(sender_id or "").strip(),
+        "_sender_name": "" if sender_is_bot else str(sender_name or "").strip(),
         "_ts": msg_dt.timestamp() if msg_dt else 0.0,
     }
 
@@ -233,24 +247,27 @@ def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dic
     }
 
 
-def _load_nik_lookup(state_dir: Path | None) -> dict[str, str]:
-    lookup: dict[str, str] = {}
+def _load_tech_lookups(state_dir: Path | None) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    nik_by_name: dict[str, str] = {}
+    tech_by_uid: dict[str, dict[str, str]] = {}
     if not state_dir:
-        return lookup
+        return nik_by_name, tech_by_uid
     ta_path = state_dir / "tech_access.json"
     if ta_path.exists():
         try:
             data = json.loads(ta_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                for v in data.values():
+                for uid, v in data.items():
                     if isinstance(v, dict):
                         nm = str(v.get("name") or "").strip().upper()
                         nk = str(v.get("nik") or "").strip()
                         if nm and nk:
-                            lookup[nm] = nk
+                            nik_by_name[nm] = nk
+                        if nm or nk:
+                            tech_by_uid[str(uid).strip()] = {"name": nm, "nik": nk}
         except Exception:
             pass
-    return lookup
+    return nik_by_name, tech_by_uid
 
 
 def merge_pt1_and_sonic(
@@ -258,21 +275,61 @@ def merge_pt1_and_sonic(
     sonic_rows: list[dict[str, Any]],
     *,
     nik_lookup: dict[str, str] | None = None,
+    uid_lookup: dict[str, dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Gabungkan data PT SATU dengan data teknis SONIC (berdasarkan ODP & No.Internet), dedup per order."""
+    """Gabungkan multi-pesan WO di TEAM PT 1 NUNUKAN, lalu lengkapi kolom kosong dari SONIC PT.1 NUNUKAN."""
+    fill_fields = (
+        "tanggal",
+        "nik",
+        "nama_teknisi",
+        "type_order",
+        "no_order",
+        "wonum",
+        "tanggal_pi",
+        "nama_costumer",
+        "alamat_instalasi",
+        "no_internet",
+        "onu_sn",
+        "paket",
+        "cp_pelanggan",
+        "sto",
+        "status",
+        "qr_pelanggan",
+        "qr_odp",
+        "_odp",
+    )
     by_order: dict[str, dict[str, Any]] = {}
-    for row in pt1_rows:
-        key = str(row.get("wonum") or row.get("no_order") or f"{row.get('nama_costumer')}:{row.get('tanggal')}").upper()
+    for row in sorted(pt1_rows, key=lambda x: float(x.get("_ts") or 0)):
+        item = dict(row)
+        # Resolve pengirim grup TEAM PT 1 NUNUKAN ke tech_access.json jika tersedia
+        sid = str(item.get("_sender_id") or "").strip()
+        if sid and uid_lookup and sid in uid_lookup:
+            uinfo = uid_lookup[sid]
+            if not item.get("nama_teknisi") and uinfo.get("name"):
+                item["nama_teknisi"] = uinfo["name"]
+            if not item.get("nik") and uinfo.get("nik"):
+                item["nik"] = uinfo["nik"]
+
+        key = str(item.get("wonum") or item.get("no_order") or f"{item.get('nama_costumer')}:{item.get('tanggal')}").upper()
         prev = by_order.get(key)
-        if prev is None or float(row.get("_ts") or 0) >= float(prev.get("_ts") or 0):
-            by_order[key] = dict(row)
+        if prev is None:
+            by_order[key] = item
+        else:
+            for fk in fill_fields:
+                if not prev.get(fk) and item.get(fk):
+                    prev[fk] = item[fk]
 
     sonic_by_odp: dict[str, list[dict[str, Any]]] = {}
+    sonic_by_hsi: dict[str, list[dict[str, Any]]] = {}
     for s in sonic_rows:
         odp = str(s.get("odp") or "").upper()
         if odp:
             sonic_by_odp.setdefault(odp, []).append(s)
+        for hsi in (s.get("hsi_map") or {}):
+            sonic_by_hsi.setdefault(str(hsi).strip(), []).append(s)
     for lst in sonic_by_odp.values():
+        lst.sort(key=lambda x: float(x.get("_ts") or 0))
+    for lst in sonic_by_hsi.values():
         lst.sort(key=lambda x: float(x.get("_ts") or 0))
 
     merged: list[dict[str, Any]] = []
@@ -280,34 +337,39 @@ def merge_pt1_and_sonic(
         if not row.get("nik") and nik_lookup:
             row["nik"] = nik_lookup.get(str(row.get("nama_teknisi") or "").upper(), "")
 
+        inet = str(row.get("no_internet") or "").strip()
         odp = str(row.get("_odp") or "").upper()
-        candidates = sonic_by_odp.get(odp, []) if odp else []
+        pt_ts = float(row.get("_ts") or 0)
+
+        # Prioritas 1: cocok No.Internet di tabel port_odp SONIC; Prioritas 2: cocok ODP
+        candidates = (sonic_by_hsi.get(inet, []) if inet else []) or (sonic_by_odp.get(odp, []) if odp else [])
         matched_sonic: dict[str, Any] | None = None
         if candidates:
-            pt_ts = float(row.get("_ts") or 0)
             after = [c for c in candidates if float(c.get("_ts") or 0) >= pt_ts]
             matched_sonic = after[0] if after else candidates[-1]
 
         if matched_sonic:
-            inet = str(row.get("no_internet") or "").strip()
             hsi_map: dict[str, tuple[str, str]] = matched_sonic.get("hsi_map") or {}
             port_no, port_sn = hsi_map.get(inet, ("", ""))
-            row["onu_sn"] = port_sn or matched_sonic.get("onu_sn") or row.get("onu_sn") or ""
-            row["qr_odp"] = matched_sonic.get("qr_odp") or row.get("qr_odp") or ""
-            drop_by_port: dict[str, str] = matched_sonic.get("dropcore_by_port") or {}
-            drop_codes: list[str] = matched_sonic.get("dropcore_codes") or []
-            if port_no and port_no in drop_by_port:
-                row["qr_pelanggan"] = drop_by_port[port_no]
-            elif len(drop_codes) == 1:
-                row["qr_pelanggan"] = drop_codes[0]
-            elif drop_codes:
-                row["qr_pelanggan"] = ", ".join(drop_codes)
+            if not row.get("onu_sn"):
+                row["onu_sn"] = port_sn or matched_sonic.get("onu_sn") or ""
+            if not row.get("qr_odp"):
+                row["qr_odp"] = matched_sonic.get("qr_odp") or ""
+            if not row.get("qr_pelanggan"):
+                drop_by_port: dict[str, str] = matched_sonic.get("dropcore_by_port") or {}
+                drop_codes: list[str] = matched_sonic.get("dropcore_codes") or []
+                if port_no and port_no in drop_by_port:
+                    row["qr_pelanggan"] = drop_by_port[port_no]
+                elif len(drop_codes) == 1:
+                    row["qr_pelanggan"] = drop_codes[0]
+                elif drop_codes:
+                    row["qr_pelanggan"] = ", ".join(drop_codes)
             if not row.get("tanggal_pi") and matched_sonic.get("time"):
                 t_raw = str(matched_sonic["time"])
                 tm = re.match(r"(\d{4})-(\d{2})-(\d{2})", t_raw)
                 row["tanggal_pi"] = f"{tm.group(3)}/{tm.group(2)}/{tm.group(1)}" if tm else t_raw
-            if row.get("status") in ("", "ASSIGNED"):
-                row["status"] = "VALINS"
+            if not row.get("sto") and matched_sonic.get("odp"):
+                row["sto"] = extract_sto_from_odp(matched_sonic["odp"])
         merged.append(row)
     return merged
 
@@ -375,8 +437,10 @@ def build_provi_rekap_xlsx(
 
     counts: dict[str, dict[str, int]] = {}
     for r in rows:
-        nm = str(r.get("nama_teknisi") or "TANPA NAMA").strip().upper()
-        tp = str(r.get("type_order") or "CREATE").strip().upper()
+        nm = str(r.get("nama_teknisi") or "").strip().upper()
+        if not nm:
+            continue
+        tp = str(r.get("type_order") or "").strip().upper()
         bucket = counts.setdefault(nm, {"create": 0, "modify": 0, "orbit": 0})
         if tp == "ORBIT":
             bucket["orbit"] += 1
@@ -536,6 +600,7 @@ async def fetch_and_build_provi_rekap(
             raise RuntimeError("Grup TEAM PT 1 NUNUKAN maupun SONIC PT.1 NUNUKAN tidak ditemukan di daftar grup Telethon.")
 
         scanned_counts = {"pt1": 0, "sonic": 0}
+        sender_cache: dict[int, tuple[str, bool]] = {}
 
         async def _collect(chat_id: int | None, is_pt1: bool) -> str:
             if chat_id is None:
@@ -562,7 +627,27 @@ async def fetch_and_build_provi_rekap(
                 if not txt.strip():
                     continue
                 if is_pt1:
-                    parsed = parse_pt_satu_message(txt, local_dt)
+                    s_id = getattr(msg, "sender_id", None)
+                    s_name = ""
+                    s_is_bot = False
+                    if isinstance(s_id, int) and s_id > 0:
+                        if s_id not in sender_cache:
+                            try:
+                                snd = await msg.get_sender()
+                                fn = " ".join(
+                                    p for p in (getattr(snd, "first_name", "") or "", getattr(snd, "last_name", "") or "") if p
+                                ).strip()
+                                sender_cache[s_id] = (fn, bool(getattr(snd, "bot", False)))
+                            except Exception:
+                                sender_cache[s_id] = ("", False)
+                        s_name, s_is_bot = sender_cache[s_id]
+                    parsed = parse_pt_satu_message(
+                        txt,
+                        local_dt,
+                        sender_id=str(s_id or ""),
+                        sender_name=s_name,
+                        sender_is_bot=s_is_bot,
+                    )
                     if parsed:
                         pt1_rows.append(parsed)
                 else:
@@ -579,8 +664,8 @@ async def fetch_and_build_provi_rekap(
         except Exception:
             pass
 
-    nik_lookup = _load_nik_lookup(state_dir)
-    merged = merge_pt1_and_sonic(pt1_rows, sonic_rows, nik_lookup=nik_lookup)
+    nik_lookup, uid_lookup = _load_tech_lookups(state_dir)
+    merged = merge_pt1_and_sonic(pt1_rows, sonic_rows, nik_lookup=nik_lookup, uid_lookup=uid_lookup)
     xlsx_bytes = build_provi_rekap_xlsx(merged, period_title=period_lbl, start_dt=start_dt, end_dt=end_dt)
     filename = f"REKAP_PSB_PROVI_{fn_tag}.xlsx"
     active_days = sorted({str(r.get("tanggal") or "") for r in merged if r.get("tanggal")})

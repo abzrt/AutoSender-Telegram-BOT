@@ -85,7 +85,7 @@ def test_parse_merge_and_export_provi_rekap_xlsx() -> None:
     assert row["qr_odp"] == "T2X0I7XF81NX"
     assert row["qr_pelanggan"] == "T2X0I7XF81NX"
     assert row["tanggal_pi"] == "02/11/2026"
-    assert row["status"] == "VALINS"
+    assert row["status"] == ""
 
     xlsx_bytes = build_provi_rekap_xlsx(merged, period_title="November 2026")
     wb = load_workbook(io.BytesIO(xlsx_bytes))
@@ -103,3 +103,42 @@ def test_parse_merge_and_export_provi_rekap_xlsx() -> None:
     assert r_headers == REKAP_PSB_HEADERS
     assert ws_r.cell(row=2, column=1).value == "ANJELO"
     assert ws_r.cell(row=2, column=5).value == 1
+
+
+def test_sender_name_multi_message_merge_and_blank_missing() -> None:
+    tz = ZoneInfo("Asia/Makassar")
+    t1 = datetime(2026, 11, 5, 9, 0, tzinfo=tz)
+    t2 = datetime(2026, 11, 5, 10, 0, tzinfo=tz)
+
+    # Pesan 1 dikirim langsung teknisi tanpa baris 'Teknisi:'
+    m1 = parse_pt_satu_message(
+        "WO069999999\nNama Pelanggan: SITI AMINAH\nODP: ODP-NNK-FX/010",
+        t1,
+        sender_id="1433434314",
+        sender_name="Arifin",
+        sender_is_bot=False,
+    )
+    # Pesan 2 follow-up untuk WO sama yang melengkapi SN & Status
+    m2 = parse_pt_satu_message(
+        "WO069999999\nONU SN: ZTEG12345678\nStatus: PS",
+        t2,
+        sender_id="1433434314",
+        sender_name="Arifin",
+        sender_is_bot=False,
+    )
+    assert m1 is not None and m2 is not None
+    merged = merge_pt1_and_sonic(
+        [m1, m2],
+        [],
+        uid_lookup={"1433434314": {"name": "ARIFIN", "nik": "16983839"}},
+    )
+    assert len(merged) == 1
+    r = merged[0]
+    assert r["nama_teknisi"] == "ARIFIN"
+    assert r["nik"] == "16983839"
+    assert r["onu_sn"] == "ZTEG12345678"
+    assert r["status"] == "PS"
+    # Kolom yang tidak ketemu dibiarkan kosong
+    assert r["qr_odp"] == ""
+    assert r["qr_pelanggan"] == ""
+    assert r["paket"] == ""
