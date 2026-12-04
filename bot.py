@@ -260,7 +260,7 @@ def build_provisioning_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("📱 ADING Mobile & Web (Auto-Dispatch)", callback_data="menu:ading")],
-            [InlineKeyboardButton("👷 Assign WO (Lensa Ops)", callback_data="ops:assign:prov")],
+            [InlineKeyboardButton("👷 Assign WO / AO / SC (Lensa Ops)", callback_data="ops:assign:prov")],
             [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:provisioning:0")],
             [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
             [InlineKeyboardButton("📋 List PSB Hari Ini", callback_data="prov:psblist")],
@@ -268,14 +268,9 @@ def build_provisioning_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🖥️ Status WFM & Channel", callback_data="prov:wfmstatus"),
                 InlineKeyboardButton("📡 Tes 7 Channel", callback_data="prov:testchannels"),
             ],
-            [InlineKeyboardButton("✨ Buat Jadwal Provisioning", callback_data="menu:custom")],
             [
+                InlineKeyboardButton("✨ Buat Jadwal Provisioning", callback_data="custom:new"),
                 InlineKeyboardButton("📋 Jadwal Provisioning", callback_data="menu:list:provisioning"),
-                InlineKeyboardButton("📜 Riwayat Kirim", callback_data="menu:history"),
-            ],
-            [
-                InlineKeyboardButton("📇 Kelola Target", callback_data="menu:targets"),
-                InlineKeyboardButton("🆔 Cek Chat ID / Topic", callback_data="menu:chatid"),
             ],
             [InlineKeyboardButton("⬅️ Kembali ke Menu Awal", callback_data="menu:home")],
         ]
@@ -319,14 +314,9 @@ def build_assurance_menu_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("📊 List Closing Tiket", callback_data="assur:closing")],
             [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:assurance:0")],
             [InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur")],
-            [InlineKeyboardButton("✨ Buat Jadwal Assurance", callback_data="menu:custom")],
             [
+                InlineKeyboardButton("✨ Buat Jadwal Assurance", callback_data="custom:new"),
                 InlineKeyboardButton("📋 Jadwal Assurance", callback_data="menu:list:assurance"),
-                InlineKeyboardButton("📇 Kelola Target", callback_data="menu:targets"),
-            ],
-            [
-                InlineKeyboardButton("👥 Preset Tim", callback_data="menu:presets"),
-                InlineKeyboardButton("📜 Riwayat Kirim", callback_data="menu:history"),
             ],
             [InlineKeyboardButton("⬅️ Kembali ke Menu Awal", callback_data="menu:home")],
         ]
@@ -338,14 +328,9 @@ def build_maintenance_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:maintenance:0")],
-            [InlineKeyboardButton("✨ Buat Jadwal Maintenance", callback_data="menu:custom")],
             [
+                InlineKeyboardButton("✨ Buat Jadwal Maintenance", callback_data="custom:new"),
                 InlineKeyboardButton("📋 Jadwal Maintenance", callback_data="menu:list:maintenance"),
-                InlineKeyboardButton("📇 Kelola Target", callback_data="menu:targets"),
-            ],
-            [
-                InlineKeyboardButton("👥 Preset Tim", callback_data="menu:presets"),
-                InlineKeyboardButton("📜 Riwayat Kirim", callback_data="menu:history"),
             ],
             [InlineKeyboardButton("⬅️ Kembali ke Menu Awal", callback_data="menu:home")],
         ]
@@ -5209,93 +5194,6 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise
         return
 
-    if data.startswith("chk:list:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:open:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:ltog:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
-        field = parts[5] if len(parts) > 5 else "done_progress"
-        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:tog:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        field = parts[4] if len(parts) > 4 else "done_progress"
-        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:recap:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        recap_txt = format_checklist_recap_text(config.schedules_file.parent, config.tzinfo, division)
-        if len(parts) > 3 and parts[3] == "send":
-            chat = update.effective_chat
-            if chat:
-                sent_chk = await context.bot.send_message(chat_id=chat.id, text=recap_txt)
-                await replace_previous_wo_messages(
-                    context.bot,
-                    config.schedules_file.parent,
-                    f"CHK_RECAP:{division}:{chat.id}",
-                    [{"chat_id": chat.id, "message_id": sent_chk.message_id}],
-                )
-            return
-        try:
-            await query.edit_message_text(
-                f"<pre>{html.escape(recap_txt[:3950])}</pre>",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [InlineKeyboardButton("📤 Kirim ke Chat Ini", callback_data=f"chk:recap:{division}:send")],
-                        [
-                            InlineKeyboardButton("⬅️ Daftar Order", callback_data=f"chk:list:{division}:0"),
-                            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
-                        ],
-                    ]
-                ),
-            )
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
     if data == "menu:ading":
         chat_id = update.effective_chat.id if update.effective_chat else "N/A"
         thread_id = getattr(query.message, "message_thread_id", None) if query.message else None
@@ -5416,93 +5314,6 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise
         return
 
-    if data.startswith("chk:list:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:open:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:ltog:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
-        field = parts[5] if len(parts) > 5 else "done_progress"
-        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:tog:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        field = parts[4] if len(parts) > 4 else "done_progress"
-        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:recap:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        recap_txt = format_checklist_recap_text(config.schedules_file.parent, config.tzinfo, division)
-        if len(parts) > 3 and parts[3] == "send":
-            chat = update.effective_chat
-            if chat:
-                sent_chk = await context.bot.send_message(chat_id=chat.id, text=recap_txt)
-                await replace_previous_wo_messages(
-                    context.bot,
-                    config.schedules_file.parent,
-                    f"CHK_RECAP:{division}:{chat.id}",
-                    [{"chat_id": chat.id, "message_id": sent_chk.message_id}],
-                )
-            return
-        try:
-            await query.edit_message_text(
-                f"<pre>{html.escape(recap_txt[:3950])}</pre>",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [InlineKeyboardButton("📤 Kirim ke Chat Ini", callback_data=f"chk:recap:{division}:send")],
-                        [
-                            InlineKeyboardButton("⬅️ Daftar Order", callback_data=f"chk:list:{division}:0"),
-                            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
-                        ],
-                    ]
-                ),
-            )
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
     if data == "ading:test":
         chat = update.effective_chat
         if chat:
@@ -5598,93 +5409,6 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise
         return
 
-    if data.startswith("chk:list:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:open:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:ltog:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
-        field = parts[5] if len(parts) > 5 else "done_progress"
-        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:tog:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        field = parts[4] if len(parts) > 4 else "done_progress"
-        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:recap:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        recap_txt = format_checklist_recap_text(config.schedules_file.parent, config.tzinfo, division)
-        if len(parts) > 3 and parts[3] == "send":
-            chat = update.effective_chat
-            if chat:
-                sent_chk = await context.bot.send_message(chat_id=chat.id, text=recap_txt)
-                await replace_previous_wo_messages(
-                    context.bot,
-                    config.schedules_file.parent,
-                    f"CHK_RECAP:{division}:{chat.id}",
-                    [{"chat_id": chat.id, "message_id": sent_chk.message_id}],
-                )
-            return
-        try:
-            await query.edit_message_text(
-                f"<pre>{html.escape(recap_txt[:3950])}</pre>",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [InlineKeyboardButton("📤 Kirim ke Chat Ini", callback_data=f"chk:recap:{division}:send")],
-                        [
-                            InlineKeyboardButton("⬅️ Daftar Order", callback_data=f"chk:list:{division}:0"),
-                            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
-                        ],
-                    ]
-                ),
-            )
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
     if data == "menu:assurance":
         if context.user_data is not None:
             context.user_data["active_division"] = "assurance"
@@ -5744,93 +5468,6 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"🔄 Refresh selesai! <b>{updated_count}</b> target &amp; username berhasil diperbarui dari Telegram.\n\n{text}",
                 parse_mode="HTML",
                 reply_markup=markup,
-            )
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:list:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:open:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:ltog:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
-        field = parts[5] if len(parts) > 5 else "done_progress"
-        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:tog:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        field = parts[4] if len(parts) > 4 else "done_progress"
-        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:recap:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        recap_txt = format_checklist_recap_text(config.schedules_file.parent, config.tzinfo, division)
-        if len(parts) > 3 and parts[3] == "send":
-            chat = update.effective_chat
-            if chat:
-                sent_chk = await context.bot.send_message(chat_id=chat.id, text=recap_txt)
-                await replace_previous_wo_messages(
-                    context.bot,
-                    config.schedules_file.parent,
-                    f"CHK_RECAP:{division}:{chat.id}",
-                    [{"chat_id": chat.id, "message_id": sent_chk.message_id}],
-                )
-            return
-        try:
-            await query.edit_message_text(
-                f"<pre>{html.escape(recap_txt[:3950])}</pre>",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [InlineKeyboardButton("📤 Kirim ke Chat Ini", callback_data=f"chk:recap:{division}:send")],
-                        [
-                            InlineKeyboardButton("⬅️ Daftar Order", callback_data=f"chk:list:{division}:0"),
-                            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
-                        ],
-                    ]
-                ),
             )
         except BadRequest as exc:
             if "Message is not modified" not in str(exc):
@@ -5927,93 +5564,6 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         text, markup = format_history_menu(history)
         try:
             await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:list:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:open:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:ltog:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
-        field = parts[5] if len(parts) > 5 else "done_progress"
-        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:tog:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        field = parts[4] if len(parts) > 4 else "done_progress"
-        toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_detail_view(config.schedules_file.parent, config.tzinfo, division, idx)
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-        return
-
-    if data.startswith("chk:recap:"):
-        parts = data.split(":")
-        division = parts[2] if len(parts) > 2 else "provisioning"
-        recap_txt = format_checklist_recap_text(config.schedules_file.parent, config.tzinfo, division)
-        if len(parts) > 3 and parts[3] == "send":
-            chat = update.effective_chat
-            if chat:
-                sent_chk = await context.bot.send_message(chat_id=chat.id, text=recap_txt)
-                await replace_previous_wo_messages(
-                    context.bot,
-                    config.schedules_file.parent,
-                    f"CHK_RECAP:{division}:{chat.id}",
-                    [{"chat_id": chat.id, "message_id": sent_chk.message_id}],
-                )
-            return
-        try:
-            await query.edit_message_text(
-                f"<pre>{html.escape(recap_txt[:3950])}</pre>",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(
-                    [
-                        [InlineKeyboardButton("📤 Kirim ke Chat Ini", callback_data=f"chk:recap:{division}:send")],
-                        [
-                            InlineKeyboardButton("⬅️ Daftar Order", callback_data=f"chk:list:{division}:0"),
-                            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
-                        ],
-                    ]
-                ),
-            )
         except BadRequest as exc:
             if "Message is not modified" not in str(exc):
                 raise
