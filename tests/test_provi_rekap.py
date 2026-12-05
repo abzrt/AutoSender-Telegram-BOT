@@ -142,3 +142,27 @@ def test_sender_name_multi_message_merge_and_blank_missing() -> None:
     assert r["qr_odp"] == ""
     assert r["qr_pelanggan"] == ""
     assert r["paket"] == ""
+
+
+def test_async_reply_and_valins_different_time_matching() -> None:
+    tz = ZoneInfo("Asia/Makassar")
+    # Pesan 1: TASK ASSIGNED di PT 1 (msg_id=500)
+    m1 = parse_pt_satu_message(PT1_SAMPLE, datetime(2026, 11, 2, 10, 35, tzinfo=tz), msg_id=500)
+    # Pesan 2: Reply teknisi 2 jam kemudian TANPA mengulang WO, hanya SN + Valins ID + OLT
+    m2 = parse_pt_satu_message(
+        "48575443296998BB\nValins ID: 36431237\nSummary ODP: ODP-NNK-FX/048\nIP OLT: 172.20.163.21\nSlot: 1\nPort: 3",
+        datetime(2026, 11, 2, 12, 40, tzinfo=tz),
+        msg_id=501,
+        reply_to_msg_id=500,
+    )
+    # Pesan SONIC dikirim 1 hari sebelumnya (waktu tidak bersamaan)
+    s_early = parse_sonic_valins_message(SONIC_SAMPLE, datetime(2026, 11, 1, 9, 34, tzinfo=tz))
+    assert m1 is not None and m2 is not None and s_early is not None
+
+    merged = merge_pt1_and_sonic([m1, m2], [s_early])
+    assert len(merged) == 1
+    r = merged[0]
+    assert r["wonum"] == "WO067574152"
+    assert r["onu_sn"] == "48575443296998BB"
+    assert r["qr_odp"] == "T2X0I7XF81NX"
+    assert r["qr_pelanggan"] == "T2X0I7XF81NX"

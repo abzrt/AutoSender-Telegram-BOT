@@ -88,17 +88,22 @@ def parse_pt_satu_message(
     sender_id: str = "",
     sender_name: str = "",
     sender_is_bot: bool = False,
+    msg_id: int | None = None,
+    reply_to_msg_id: int | None = None,
 ) -> dict[str, Any] | None:
-    """Parse pesan order / laporan WO dari grup TEAM PT 1 NUNUKAN."""
+    """Parse pesan order / laporan WO (termasuk reply) dari grup TEAM PT 1 NUNUKAN."""
     raw = str(text or "")
     if not raw.strip():
         return None
-    if (
-        "TASK ASSIGNED" not in raw.upper()
-        and "AO/SC" not in raw.upper()
-        and not re.search(r"\bWO\d{5,}\b", raw, re.I)
-        and not re.search(r"\b(?:AO[A-Za-z0-9]{6,}|SC\d{6,}|MO\d{6,})\b", raw)
-    ):
+    has_order_hint = (
+        "TASK ASSIGNED" in raw.upper()
+        or "AO/SC" in raw.upper()
+        or "VALINS ID" in raw.upper()
+        or bool(re.search(r"\bWO\d{5,}\b", raw, re.I))
+        or bool(re.search(r"\b(?:AO[A-Za-z0-9]{6,}|SC\d{6,}|MO\d{6,})\b", raw))
+        or bool(re.search(r"^\s*([0-9A-F]{16}|(?:ZTEG|HWTC|FHTT|ALCL|GPON)[A-Z0-9]{8,14})\s*$", raw, re.MULTILINE))
+    )
+    if not has_order_hint and not reply_to_msg_id:
         return None
 
     def _field(pattern: str) -> str:
@@ -157,10 +162,14 @@ def parse_pt_satu_message(
         if sn_line_m:
             onu_sn_pt1 = sn_line_m.group(1).strip().upper()
     valins_id_pt1 = _clean_dash(_field(r"Valins\s+ID\s*:\s*([^\r\n]+)"))
+    ip_olt_pt1 = _clean_dash(_field(r"IP\s+OLT\s*:\s*([^\r\n]+)"))
+    slot_pt1 = _clean_dash(_field(r"Slot\s*:\s*([^\r\n]+)"))
+    port_pt1 = _clean_dash(_field(r"Port\s*:\s*([^\r\n]+)"))
+    olt_key_pt1 = f"{ip_olt_pt1}:{slot_pt1}:{port_pt1}" if (ip_olt_pt1 and slot_pt1 and port_pt1) else ""
     qr_odp_pt1 = _clean_dash(_field(r"QR[\s\-]*(?:Code\s+)?ODP\s*:\s*([^\r\n]+)"))
     qr_pel_pt1 = _clean_dash(_field(r"QR[\s\-]*(?:Code\s+)?(?:Pelanggan|Dropcore)\s*:\s*([^\r\n]+)"))
 
-    if not (wonum or no_order or nama_cust):
+    if not (wonum or no_order or nama_cust or valins_id_pt1 or onu_sn_pt1 or qr_odp_pt1 or qr_pel_pt1):
         return None
 
     sto = extract_sto_from_odp(odp)
@@ -191,6 +200,9 @@ def parse_pt_satu_message(
         "qr_odp": qr_odp_pt1,
         "_odp": odp,
         "_valins_id": valins_id_pt1,
+        "_olt_key": olt_key_pt1,
+        "_msg_id": msg_id,
+        "_reply_to_id": reply_to_msg_id,
         "_sender_id": "" if sender_is_bot else str(sender_id or "").strip(),
         "_sender_name": "" if sender_is_bot else str(sender_name or "").strip(),
         "_ts": msg_dt.timestamp() if msg_dt else 0.0,
@@ -213,6 +225,10 @@ def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dic
     odp = _clean_dash(_field(r"Summary\s+ODP\s*:\s*([^\r\n]+)")).upper()
     time_str = _clean_dash(_field(r"Time\s*:\s*([^\r\n]+)"))
     onu_sn = _clean_dash(_field(r"ONU\s+SN\s*:\s*([^\r\n]+)")).upper()
+    ip_olt = _clean_dash(_field(r"IP\s+OLT\s*:\s*([^\r\n]+)"))
+    slot = _clean_dash(_field(r"Slot\s*:\s*([^\r\n]+)"))
+    port = _clean_dash(_field(r"Port\s*:\s*([^\r\n]+)"))
+    olt_key = f"{ip_olt}:{slot}:{port}" if (ip_olt and slot and port) else ""
 
     # Parse QR-Code ODP (baris setelah header QR-Code ODP)
     qr_odp = ""
@@ -237,12 +253,17 @@ def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dic
 
     # Parse tabel port_odp|onu_id|onu_sn|sip1|sip2|no_hsi|... untuk mencocokkan no_internet -> port & onu_sn
     hsi_map: dict[str, tuple[str, str]] = {}
+    sn_set: set[str] = set()
+    if onu_sn:
+        sn_set.add(onu_sn)
     for ln in raw.splitlines():
         if "|" in ln and re.match(r"^\s*\d+\|", ln):
             cols = [c.strip() for c in ln.split("|")]
             port_no = cols[0] if len(cols) > 0 else ""
-            row_sn = cols[2] if len(cols) > 2 else ""
+            row_sn = cols[2].upper() if len(cols) > 2 else ""
             row_hsi = cols[5] if len(cols) > 5 else ""
+            if row_sn and row_sn != "NONE":
+                sn_set.add(row_sn)
             if row_hsi:
                 hsi_map[row_hsi] = (port_no, row_sn)
 
@@ -252,8 +273,10 @@ def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dic
     return {
         "valins_id": valins_id,
         "odp": odp,
+        "olt_key": olt_key,
         "time": time_str,
         "onu_sn": onu_sn,
+        "sn_set": sorted(sn_set),
         "qr_odp": qr_odp,
         "dropcore_by_port": dropcore_by_port,
         "dropcore_codes": dropcore_codes,
@@ -313,8 +336,10 @@ def merge_pt1_and_sonic(
         "qr_odp",
         "_odp",
         "_valins_id",
+        "_olt_key",
     )
     by_order: dict[str, dict[str, Any]] = {}
+    msg_id_to_key: dict[int, str] = {}
     for row in sorted(pt1_rows, key=lambda x: float(x.get("_ts") or 0)):
         item = dict(row)
         # Resolve pengirim grup TEAM PT 1 NUNUKAN ke tech_access.json jika tersedia
@@ -326,7 +351,21 @@ def merge_pt1_and_sonic(
             if not item.get("nik") and uinfo.get("nik"):
                 item["nik"] = uinfo["nik"]
 
-        key = str(item.get("wonum") or item.get("no_order") or f"{item.get('nama_costumer')}:{item.get('tanggal')}").upper()
+        rep_id = item.get("_reply_to_id")
+        key = ""
+        if isinstance(rep_id, int) and rep_id in msg_id_to_key:
+            key = msg_id_to_key[rep_id]
+        if not key:
+            if item.get("wonum") or item.get("no_order") or item.get("nama_costumer"):
+                key = str(item.get("wonum") or item.get("no_order") or f"{item.get('nama_costumer')}:{item.get('tanggal')}").upper()
+            else:
+                # Reply/pesan terpisah tanpa WO & tanpa parent WO yang dikenal: skip buat baris baru
+                continue
+
+        mid = item.get("_msg_id")
+        if isinstance(mid, int):
+            msg_id_to_key[mid] = key
+
         prev = by_order.get(key)
         if prev is None:
             by_order[key] = item
@@ -336,23 +375,26 @@ def merge_pt1_and_sonic(
                     prev[fk] = item[fk]
 
     sonic_by_valins: dict[str, list[dict[str, Any]]] = {}
-    sonic_by_odp: dict[str, list[dict[str, Any]]] = {}
+    sonic_by_sn: dict[str, list[dict[str, Any]]] = {}
     sonic_by_hsi: dict[str, list[dict[str, Any]]] = {}
+    sonic_by_odp_olt: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    sonic_by_odp: dict[str, list[dict[str, Any]]] = {}
     for s in sonic_rows:
         vid = str(s.get("valins_id") or "").strip()
         if vid:
             sonic_by_valins.setdefault(vid, []).append(s)
+        for sn_val in (s.get("sn_set") or ([s.get("onu_sn")] if s.get("onu_sn") else [])):
+            sn_u = str(sn_val or "").strip().upper()
+            if sn_u:
+                sonic_by_sn.setdefault(sn_u, []).append(s)
         odp = str(s.get("odp") or "").upper()
+        olt_k = str(s.get("olt_key") or "").strip()
+        if odp and olt_k:
+            sonic_by_odp_olt.setdefault((odp, olt_k), []).append(s)
         if odp:
             sonic_by_odp.setdefault(odp, []).append(s)
         for hsi in (s.get("hsi_map") or {}):
             sonic_by_hsi.setdefault(str(hsi).strip(), []).append(s)
-    for lst in sonic_by_valins.values():
-        lst.sort(key=lambda x: float(x.get("_ts") or 0))
-    for lst in sonic_by_odp.values():
-        lst.sort(key=lambda x: float(x.get("_ts") or 0))
-    for lst in sonic_by_hsi.values():
-        lst.sort(key=lambda x: float(x.get("_ts") or 0))
 
     merged: list[dict[str, Any]] = []
     for row in sorted(by_order.values(), key=lambda x: float(x.get("_ts") or 0)):
@@ -360,20 +402,23 @@ def merge_pt1_and_sonic(
             row["nik"] = nik_lookup.get(str(row.get("nama_teknisi") or "").upper(), "")
 
         vid = str(row.get("_valins_id") or "").strip()
+        sn_cur = str(row.get("onu_sn") or "").strip().upper()
         inet = str(row.get("no_internet") or "").strip()
         odp = str(row.get("_odp") or "").upper()
+        olt_k = str(row.get("_olt_key") or "").strip()
         pt_ts = float(row.get("_ts") or 0)
 
-        # Prioritas 1: cocok Valins ID persis; Prioritas 2: No.Internet; Prioritas 3: ODP
+        # Prioritas: 1. Valins ID -> 2. ONU SN -> 3. No.Internet -> 4. ODP+OLT(Slot/Port) -> 5. ODP
         candidates = (
             (sonic_by_valins.get(vid, []) if vid else [])
+            or (sonic_by_sn.get(sn_cur, []) if sn_cur else [])
             or (sonic_by_hsi.get(inet, []) if inet else [])
+            or (sonic_by_odp_olt.get((odp, olt_k), []) if (odp and olt_k) else [])
             or (sonic_by_odp.get(odp, []) if odp else [])
         )
         matched_sonic: dict[str, Any] | None = None
         if candidates:
-            after = [c for c in candidates if float(c.get("_ts") or 0) >= pt_ts]
-            matched_sonic = after[0] if after else candidates[-1]
+            matched_sonic = min(candidates, key=lambda c: abs(float(c.get("_ts") or 0) - pt_ts))
 
         if matched_sonic:
             hsi_map: dict[str, tuple[str, str]] = matched_sonic.get("hsi_map") or {}
@@ -634,9 +679,10 @@ async def fetch_and_build_provi_rekap(
                 return "-"
             ent = await client.get_entity(chat_id)
             title = str(getattr(ent, "title", "") or chat_id)
-            # Mulai tepat dari end_dt (offset_date) agar tidak terpotong pesan bulan baru,
-            # dan scan menyeluruh sampai start_dt tanpa terpotong limit kecil.
-            fetch_end = end_dt if is_pt1 else (end_dt + timedelta(days=2))
+            # Mulai tepat dari end_dt (offset_date) agar tidak terpotong pesan bulan baru.
+            # Untuk SONIC, perluas jendela [-3 hari, +5 hari] agar Valins yang dikirim beda hari tetap ketemu.
+            fetch_start = start_dt if is_pt1 else (start_dt - timedelta(days=3))
+            fetch_end = end_dt if is_pt1 else (end_dt + timedelta(days=5))
             key_scan = "pt1" if is_pt1 else "sonic"
             async for msg in client.iter_messages(chat_id, offset_date=fetch_end, limit=25000):
                 mdt = getattr(msg, "date", None)
@@ -645,7 +691,7 @@ async def fetch_and_build_provi_rekap(
                 if mdt.tzinfo is None:
                     mdt = mdt.replace(tzinfo=dt_timezone.utc)
                 local_dt = mdt.astimezone(tz)
-                if local_dt < start_dt:
+                if local_dt < fetch_start:
                     break
                 if local_dt >= fetch_end:
                     continue
@@ -674,6 +720,8 @@ async def fetch_and_build_provi_rekap(
                         sender_id=str(s_id or ""),
                         sender_name=s_name,
                         sender_is_bot=s_is_bot,
+                        msg_id=getattr(msg, "id", None),
+                        reply_to_msg_id=getattr(msg, "reply_to_msg_id", None),
                     )
                     if parsed:
                         pt1_rows.append(parsed)
