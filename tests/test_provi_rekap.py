@@ -166,3 +166,24 @@ def test_async_reply_and_valins_different_time_matching() -> None:
     assert r["onu_sn"] == "48575443296998BB"
     assert r["qr_odp"] == "T2X0I7XF81NX"
     assert r["qr_pelanggan"] == "T2X0I7XF81NX"
+
+
+def test_new_wo_replying_to_another_wo_keeps_own_row() -> None:
+    tz = ZoneInfo("Asia/Makassar")
+    m1 = parse_pt_satu_message(PT1_SAMPLE, datetime(2026, 11, 2, 10, 35, tzinfo=tz), msg_id=500)
+    m2_text = (
+        "📬 TASK ASSIGNED BARU 📬\n"
+        "◾ AO/SC | WO: AOi4261101080815950b90b20 | WO067594084\n"
+        "◾ Teknisi: ARIFIN (16983839)\n"
+        "◾ Nama Pelanggan: MARKUS\n"
+        "◾ Id Pelanggan : 161502308022\n"
+        "◾ ODP: ODP-NNK-FAG/022\n"
+        "◾ Package: 150 Mbps Internet\n"
+    )
+    # Dikirim sebagai reply ke msg_id=500 (atau topic yang sama), harus tetap jadi baris sendiri!
+    m2 = parse_pt_satu_message(m2_text, datetime(2026, 11, 2, 11, 52, tzinfo=tz), msg_id=505, reply_to_msg_id=500)
+    assert m1 is not None and m2 is not None
+    merged = merge_pt1_and_sonic([m1, m2], [])
+    assert len(merged) == 2
+    assert {r["wonum"] for r in merged} == {"WO067574152", "WO067594084"}
+    assert {r["no_order"] for r in merged} == {"AOi4261031033657382d2e920", "AOi4261101080815950b90b20"}

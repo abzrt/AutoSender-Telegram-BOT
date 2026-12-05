@@ -351,16 +351,17 @@ def merge_pt1_and_sonic(
             if not item.get("nik") and uinfo.get("nik"):
                 item["nik"] = uinfo["nik"]
 
+        own_key = str(item.get("wonum") or item.get("no_order") or "").strip().upper()
         rep_id = item.get("_reply_to_id")
-        key = ""
-        if isinstance(rep_id, int) and rep_id in msg_id_to_key:
+        if own_key:
+            key = own_key
+        elif isinstance(rep_id, int) and rep_id in msg_id_to_key:
             key = msg_id_to_key[rep_id]
-        if not key:
-            if item.get("wonum") or item.get("no_order") or item.get("nama_costumer"):
-                key = str(item.get("wonum") or item.get("no_order") or f"{item.get('nama_costumer')}:{item.get('tanggal')}").upper()
-            else:
-                # Reply/pesan terpisah tanpa WO & tanpa parent WO yang dikenal: skip buat baris baru
-                continue
+        elif item.get("nama_costumer"):
+            key = f"{item.get('nama_costumer')}:{item.get('tanggal')}".upper()
+        else:
+            # Reply/pesan terpisah tanpa WO & tanpa parent WO yang dikenal: skip buat baris baru
+            continue
 
         mid = item.get("_msg_id")
         if isinstance(mid, int):
