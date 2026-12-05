@@ -545,6 +545,12 @@ class TechOtpLoginManager:
         if self.forwarder is not None:
             self.forwarder.start_tech_listener(str(uid), session_str)
 
+    async def resend_code(self, uid: str) -> None:
+        entry = self._pending.get(str(uid))
+        if not entry or not entry.get("phone"):
+            raise RuntimeError("Sesi login kedaluwarsa. Klik 'Hubungkan Auto-OTP' lagi.")
+        await self.start_phone_login(uid, str(entry["phone"]))
+
     async def submit_code(self, uid: str, raw_code: str) -> str:
         entry = self._pending.get(str(uid))
         if not entry:

@@ -9232,6 +9232,47 @@ async def tech_otp_link_start(update: Update, context: ContextTypes.DEFAULT_TYPE
     return OTP_LINK_PHONE
 
 
+def _render_otp_keypad(buf: str, *, note: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    digits = list(buf[:5])
+    slots = " ".join(digits[i] if i < len(digits) else "⬜" for i in range(5))
+    note_line = f"\n\n{note}" if note else ""
+    text = (
+        "<b>📩 Hubungkan Auto-OTP (Langkah 2/2 — Kode Login)</b>\n\n"
+        "Telegram telah mengirim <b>kode login 5 digit</b> ke chat resmi <i>Telegram</i> Anda.\n"
+        "Masukkan kode lewat <b>tombol angka di bawah</b> (jangan diketik di chat agar kode tidak hangus oleh Telegram):\n\n"
+        f"🔢 Kode: <code>{slots}</code>{note_line}"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("1", callback_data="otpkp:1"),
+                InlineKeyboardButton("2", callback_data="otpkp:2"),
+                InlineKeyboardButton("3", callback_data="otpkp:3"),
+            ],
+            [
+                InlineKeyboardButton("4", callback_data="otpkp:4"),
+                InlineKeyboardButton("5", callback_data="otpkp:5"),
+                InlineKeyboardButton("6", callback_data="otpkp:6"),
+            ],
+            [
+                InlineKeyboardButton("7", callback_data="otpkp:7"),
+                InlineKeyboardButton("8", callback_data="otpkp:8"),
+                InlineKeyboardButton("9", callback_data="otpkp:9"),
+            ],
+            [
+                InlineKeyboardButton("⌫ Hapus", callback_data="otpkp:del"),
+                InlineKeyboardButton("0", callback_data="otpkp:0"),
+                InlineKeyboardButton("✅ Kirim", callback_data="otpkp:ok"),
+            ],
+            [
+                InlineKeyboardButton("🔄 Kirim Ulang Kode", callback_data="otpkp:resend"),
+                InlineKeyboardButton("❌ Batal", callback_data="wiz:cancel"),
+            ],
+        ]
+    )
+    return text, kb
+
+
 async def tech_otp_receive_phone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not update.message or not update.message.text or not update.effective_user:
         return OTP_LINK_PHONE
@@ -9253,13 +9294,104 @@ async def tech_otp_receive_phone(update: Update, context: ContextTypes.DEFAULT_T
         )
         return OTP_LINK_PHONE
 
-    await update.message.reply_html(
-        "<b>📩 Hubungkan Auto-OTP (Langkah 2/2 — Kode Login)</b>\n\n"
-        "Telegram telah mengirim <b>kode login 5 digit</b> ke chat resmi <i>Telegram</i> Anda.\n"
-        "Ketik kode tersebut <b>dipisah spasi</b> agar tidak hangus oleh Telegram!\n"
-        "Contoh: <code>1 2 3 4 5</code>",
-        reply_markup=build_cancel_keyboard(),
-    )
+    if context.user_data is not None:
+        context.user_data["otp_code_buf"] = ""
+    txt, kb = _render_otp_keypad("")
+    await update.message.reply_html(txt, reply_markup=kb)
+    return OTP_LINK_CODE
+
+
+async def tech_otp_keypad_press(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user or not query.data:
+        return OTP_LINK_CODE
+    action = query.data.split(":", 1)[1]
+    buf = str((context.user_data or {}).get("otp_code_buf") or "")
+    config: BotConfig = context.bot_data["config"]
+    mgr: TechOtpLoginManager | None = context.bot_data.get("otp_login_mgr")
+
+    if action.isdigit():
+        await query.answer()
+        if len(buf) < 5:
+            buf += action
+            if context.user_data is not None:
+                context.user_data["otp_code_buf"] = buf
+            txt, kb = _render_otp_keypad(buf)
+            try:
+                await query.edit_message_text(txt, parse_mode="HTML", reply_markup=kb)
+            except BadRequest:
+                pass
+        return OTP_LINK_CODE
+
+    if action == "del":
+        await query.answer()
+        buf = buf[:-1]
+        if context.user_data is not None:
+            context.user_data["otp_code_buf"] = buf
+        txt, kb = _render_otp_keypad(buf)
+        try:
+            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=kb)
+        except BadRequest:
+            pass
+        return OTP_LINK_CODE
+
+    if action == "resend":
+        await query.answer("Mengirim ulang kode...")
+        if mgr is None:
+            await query.edit_message_text("Sesi login kedaluwarsa. Klik 'Hubungkan Auto-OTP' lagi.")
+            return ConversationHandler.END
+        try:
+            await mgr.resend_code(str(user.id))
+            if context.user_data is not None:
+                context.user_data["otp_code_buf"] = ""
+            txt, kb = _render_otp_keypad("", note="✅ <i>Kode baru sudah dikirim ulang oleh Telegram.</i>")
+            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=kb)
+        except Exception as exc:
+            txt, kb = _render_otp_keypad(buf, note=f"❌ <code>{html.escape(str(exc))}</code>")
+            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=kb)
+        return OTP_LINK_CODE
+
+    if action == "ok":
+        if len(buf) < 5:
+            await query.answer("Masukkan 5 digit kode terlebih dahulu.", show_alert=True)
+            return OTP_LINK_CODE
+        await query.answer("Memverifikasi kode...")
+        if mgr is None:
+            await query.edit_message_text("Sesi login kedaluwarsa. Klik 'Hubungkan Auto-OTP' lagi.")
+            return ConversationHandler.END
+        try:
+            res = await mgr.submit_code(str(user.id), buf)
+        except Exception as exc:
+            if context.user_data is not None:
+                context.user_data["otp_code_buf"] = ""
+            txt, kb = _render_otp_keypad(
+                "",
+                note=f"❌ <b>Gagal:</b> <code>{html.escape(str(exc))}</code>\n<i>Klik '🔄 Kirim Ulang Kode' jika kode kedaluwarsa.</i>",
+            )
+            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=kb)
+            return OTP_LINK_CODE
+
+        if context.user_data is not None:
+            context.user_data.pop("otp_code_buf", None)
+        if res == "NEED_2FA":
+            await query.edit_message_text(
+                "🔐 Akun Anda menggunakan <b>Verifikasi 2 Langkah (2FA)</b>.\n"
+                "Ketik <b>Password 2FA</b> Telegram Anda:",
+                parse_mode="HTML",
+                reply_markup=build_cancel_keyboard(),
+            )
+            return OTP_LINK_2FA
+
+        tech_info = get_tech_user(update, config) or {}
+        await query.edit_message_text(
+            "✅ <b>Auto-OTP Berhasil Dihubungkan!</b>\n"
+            "OTP dari <b>@d_n_s_bot</b> sekarang akan otomatis diteruskan lengkap dengan Nama &amp; NIK Anda.",
+            parse_mode="HTML",
+            reply_markup=build_tech_menu_keyboard(tech_info, otp_linked=True),
+        )
+        return ConversationHandler.END
+
     return OTP_LINK_CODE
 
 
@@ -9839,6 +9971,7 @@ def main() -> None:
                 MessageHandler(filters.TEXT & ~filters.COMMAND, tech_otp_receive_phone),
             ],
             OTP_LINK_CODE: [
+                CallbackQueryHandler(tech_otp_keypad_press, pattern=r"^otpkp:(\d|del|ok|resend)$"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, tech_otp_receive_code),
             ],
             OTP_LINK_2FA: [
