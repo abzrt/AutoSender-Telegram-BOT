@@ -29,7 +29,9 @@ def load_otp_config(state_dir: Path) -> dict[str, Any]:
     path = state_dir / "otp_forward_config.json"
     default: dict[str, Any] = {
         "enabled": True,
+        "source_mode": "dns_only",  # "dns_only" (@d_n_s_bot) atau "all" (semua bot)
         "send_to_tech_dm": True,
+        "broadcast_all_techs": True,
         "send_to_admins": True,
         "target_chat_ids": [],
         "recent": [],
@@ -165,9 +167,18 @@ def extract_otp_from_bot_message(
         bot_label = bname or uname or "Bot Telegram"
 
     uid, t_name, t_nik, t_sto, t_div = _match_tech_from_text(raw, techs_map or {})
+    app_name = ""
+    app_m = re.match(r"^\s*([A-Z0-9][A-Z0-9_\- ]{1,24})\s*-\s*", raw)
+    if app_m:
+        app_name = app_m.group(1).strip()
+    else:
+        login_m = re.search(r"\blogin\s+([A-Z0-9][A-Za-z0-9_\-]{1,24})\b", raw, re.IGNORECASE)
+        if login_m:
+            app_name = login_m.group(1).strip().upper()
     preview = raw if len(raw) <= 350 else (raw[:347] + "...")
     return {
         "code": code,
+        "app_name": app_name,
         "bot_name": bname,
         "bot_username": uname,
         "bot_label": bot_label,
@@ -183,6 +194,7 @@ def extract_otp_from_bot_message(
 def format_otp_forward_html(parsed: dict[str, str], now_str: str) -> tuple[str, InlineKeyboardMarkup]:
     """Susun pesan HTML + tombol salin OTP untuk dikirim ke teknisi / admin / grup."""
     code = parsed.get("code") or "-"
+    app_name = parsed.get("app_name") or ""
     bot_label = parsed.get("bot_label") or "Bot Telegram"
     t_name = parsed.get("tech_name") or "-"
     t_nik = parsed.get("tech_nik") or ""
@@ -199,10 +211,16 @@ def format_otp_forward_html(parsed: dict[str, str], now_str: str) -> tuple[str, 
     lines = [
         "🔐 <b>AUTO OTP TEKNISI</b>\n",
         f"🤖 <b>Dari Bot:</b> {html.escape(bot_label)}",
-        f"👷 <b>Teknisi:</b> {tech_line}",
-        f"🔑 <b>Kode OTP:</b> <code>{html.escape(code)}</code>",
-        f"🕒 <b>Waktu:</b> {html.escape(now_str)}",
     ]
+    if app_name:
+        lines.append(f"📱 <b>Aplikasi:</b> <b>{html.escape(app_name)}</b>")
+    lines.extend(
+        [
+            f"👷 <b>Teknisi:</b> {tech_line}",
+            f"🔑 <b>Kode OTP:</b> <code>{html.escape(code)}</code>",
+            f"🕒 <b>Waktu:</b> {html.escape(now_str)}",
+        ]
+    )
     preview = parsed.get("raw_preview") or ""
     if preview:
         lines.append(f"\n<i>Pesan asli:</i>\n<pre>{html.escape(preview)}</pre>")
@@ -250,6 +268,12 @@ class AutoOtpForwarder:
         t_uid = parsed.get("tech_uid") or ""
         if cfg.get("send_to_tech_dm", True) and t_uid.lstrip("-").isdigit():
             recipients.append(int(t_uid))
+        elif cfg.get("broadcast_all_techs", True) and not t_uid:
+            for reg_uid in self.get_tech_users().keys():
+                if str(reg_uid).lstrip("-").isdigit():
+                    ir = int(reg_uid)
+                    if ir not in recipients:
+                        recipients.append(ir)
         for cid in cfg.get("target_chat_ids") or []:
             try:
                 ic = int(cid)
@@ -331,14 +355,18 @@ class AutoOtpForwarder:
                         if not txt.strip():
                             return
                         sender = await event.get_sender()
-                        if not sender or not getattr(sender, "bot", False):
+                        chat_ent = await event.get_chat()
+                        s_uname = str(getattr(sender, "username", "") or getattr(chat_ent, "username", "") or "").strip()
+                        is_dns = s_uname.lower() == "d_n_s_bot"
+                        if not is_dns and (not sender or not getattr(sender, "bot", False)):
                             return
-                        s_uname = str(getattr(sender, "username", "") or "").strip()
                         if self_bot_username and s_uname.lower() == self_bot_username:
+                            return
+                        if str(cfg.get("source_mode") or "dns_only") == "dns_only" and not is_dns:
                             return
                         s_name = " ".join(
                             p for p in (getattr(sender, "first_name", "") or "", getattr(sender, "last_name", "") or "") if p
-                        ).strip()
+                        ).strip() or str(getattr(chat_ent, "title", "") or "")
                         parsed = extract_otp_from_bot_message(
                             txt,
                             bot_name=s_name,

@@ -67,3 +67,45 @@ def test_auto_otp_forwarder_sends_and_dedups(tmp_path) -> None:
     cfg = load_otp_config(tmp_path)
     assert len(cfg["recent"]) == 1
     assert cfg["recent"][0]["code"] == "918273"
+
+
+def test_dns_bot_lensa_otp_broadcasts_to_registered_techs(tmp_path) -> None:
+    bot_mock = MagicMock()
+    bot_mock.send_message = AsyncMock()
+    techs = {
+        "1433434314": {"name": "ARIFIN", "nik": "16983839", "sto": "NNK", "division": "PROVISIONING"},
+        "5488412744": {"name": "RA'AFIANSYAH", "nik": "16995123", "sto": "NNK", "division": "ASSURANCE"},
+    }
+    fwd = AutoOtpForwarder(
+        state_dir=tmp_path,
+        tz=ZoneInfo("Asia/Makassar"),
+        bot=bot_mock,
+        get_admin_ids=lambda: {999},
+        get_tech_users=lambda: techs,
+    )
+    msg = (
+        "LENSA - Jangan berikan kode ini kepada siapapun.\n"
+        "Kode Verifikasi untuk login LENSA Anda adalah 424424"
+    )
+    parsed = extract_otp_from_bot_message(
+        msg,
+        bot_name="DNS Bot",
+        bot_username="d_n_s_bot",
+        techs_map=techs,
+    )
+    assert parsed is not None
+    assert parsed["code"] == "424424"
+    assert parsed["app_name"] == "LENSA"
+    assert parsed["bot_username"] == "@d_n_s_bot"
+
+    html_txt, kb = format_otp_forward_html(parsed, "08:52:00 WITA")
+    assert "LENSA" in html_txt
+    assert "424424" in html_txt
+    assert "@d_n_s_bot" in html_txt
+    assert kb.inline_keyboard[0][0].copy_text.text == "424424"
+
+    # Broadcast ke 2 teknisi terdaftar + 1 admin = 3 tujuan
+    sent = asyncio.run(fwd._handle_parsed(parsed))
+    assert sent == 3
+    sent_chat_ids = {call.kwargs["chat_id"] for call in bot_mock.send_message.call_args_list}
+    assert sent_chat_ids == {1433434314, 5488412744, 999}

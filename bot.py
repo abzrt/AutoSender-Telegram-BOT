@@ -1921,15 +1921,19 @@ def format_otp_menu(state_dir: Path, known_groups: dict[str, dict[str, str]]) ->
     cfg = load_otp_config(state_dir)
     techs = load_tech_users(state_dir)
     enabled = bool(cfg.get("enabled", True))
+    src_mode = str(cfg.get("source_mode") or "dns_only")
     dm_on = bool(cfg.get("send_to_tech_dm", True))
+    bcast_on = bool(cfg.get("broadcast_all_techs", True))
     adm_on = bool(cfg.get("send_to_admins", True))
     targets = [str(c) for c in (cfg.get("target_chat_ids") or [])]
     recent = cfg.get("recent") or []
 
     lines = [
-        "<b>🔐 Auto OTP Teknisi (Semua Bot Telegram)</b>\n",
+        "<b>🔐 Auto OTP Teknisi (Auto-Forward seperti TeleFeed)</b>\n",
         f"• Status Listener: {'🟢 <b>AKTIF</b>' if enabled else '🔴 <b>NONAKTIF</b>'}",
+        f"• Sumber Bot: <b>{'@d_n_s_bot saja' if src_mode == 'dns_only' else 'Semua Bot Telegram'}</b>",
         f"• Kirim ke DM Teknisi (auto-match): {'✅ ON' if dm_on else '❌ OFF'}",
+        f"• Broadcast Semua Teknisi (jika tanpa nama): {'✅ ON' if bcast_on else '❌ OFF'}",
         f"• Kirim ke Admin: {'✅ ON' if adm_on else '❌ OFF'}",
     ]
     if targets:
@@ -1954,11 +1958,18 @@ def format_otp_menu(state_dir: Path, known_groups: dict[str, dict[str, str]]) ->
         lines.append("\n<i>Belum ada OTP yang diteruskan.</i>")
 
     buttons: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton("🔴 Matikan Auto OTP" if enabled else "🟢 Aktifkan Auto OTP", callback_data="otp:toggle")],
+        [
+            InlineKeyboardButton("🔴 Matikan Auto OTP" if enabled else "🟢 Aktifkan Auto OTP", callback_data="otp:toggle"),
+            InlineKeyboardButton(
+                "🎯 Sumber: @d_n_s_bot" if src_mode == "dns_only" else "🎯 Sumber: Semua Bot",
+                callback_data="otp:togglesrc",
+            ),
+        ],
         [
             InlineKeyboardButton(f"👷 DM Teknisi: {'ON' if dm_on else 'OFF'}", callback_data="otp:toggledm"),
-            InlineKeyboardButton(f"👑 Admin: {'ON' if adm_on else 'OFF'}", callback_data="otp:toggleadm"),
+            InlineKeyboardButton(f"📢 Semua Teknisi: {'ON' if bcast_on else 'OFF'}", callback_data="otp:togglebcast"),
         ],
+        [InlineKeyboardButton(f"👑 Kirim ke Admin: {'ON' if adm_on else 'OFF'}", callback_data="otp:toggleadm")],
     ]
     # Tampilkan SEMUA grup & channel (tanpa batas 8)
     group_items = [
@@ -4799,14 +4810,20 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 )
         return
 
-    if data == "otp:menu" or data in ("otp:toggle", "otp:toggledm", "otp:toggleadm", "otp:cleargroups") or data.startswith("otp:grp:"):
+    if data == "otp:menu" or data in ("otp:toggle", "otp:togglesrc", "otp:toggledm", "otp:togglebcast", "otp:toggleadm", "otp:cleargroups") or data.startswith("otp:grp:"):
         state_dir = config.schedules_file.parent
         cfg_otp = load_otp_config(state_dir)
         if data == "otp:toggle":
             cfg_otp["enabled"] = not bool(cfg_otp.get("enabled", True))
             save_otp_config(state_dir, cfg_otp)
+        elif data == "otp:togglesrc":
+            cfg_otp["source_mode"] = "all" if str(cfg_otp.get("source_mode") or "dns_only") == "dns_only" else "dns_only"
+            save_otp_config(state_dir, cfg_otp)
         elif data == "otp:toggledm":
             cfg_otp["send_to_tech_dm"] = not bool(cfg_otp.get("send_to_tech_dm", True))
+            save_otp_config(state_dir, cfg_otp)
+        elif data == "otp:togglebcast":
+            cfg_otp["broadcast_all_techs"] = not bool(cfg_otp.get("broadcast_all_techs", True))
             save_otp_config(state_dir, cfg_otp)
         elif data == "otp:toggleadm":
             cfg_otp["send_to_admins"] = not bool(cfg_otp.get("send_to_admins", True))
