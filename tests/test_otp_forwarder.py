@@ -109,3 +109,38 @@ def test_dns_bot_lensa_otp_broadcasts_to_registered_techs(tmp_path) -> None:
     assert sent == 3
     sent_chat_ids = {call.kwargs["chat_id"] for call in bot_mock.send_message.call_args_list}
     assert sent_chat_ids == {1433434314, 5488412744, 999}
+
+
+def test_per_technician_session_attributes_owner_and_forwards_to_admin(tmp_path) -> None:
+    bot_mock = MagicMock()
+    bot_mock.send_message = AsyncMock()
+    techs = {
+        "1433434314": {"name": "ANJELO MARTIN WEO", "nik": "16060723", "sto": "NNK", "division": "PROVISIONING"},
+    }
+    fwd = AutoOtpForwarder(
+        state_dir=tmp_path,
+        tz=ZoneInfo("Asia/Makassar"),
+        bot=bot_mock,
+        get_admin_ids=lambda: {217411824},
+        get_tech_users=lambda: techs,
+    )
+    msg = (
+        "LENSA - Jangan berikan kode ini kepada siapapun.\n"
+        "Kode Verifikasi untuk login LENSA Anda adalah 778899"
+    )
+    parsed = extract_otp_from_bot_message(
+        msg,
+        bot_name="DNS Bot",
+        bot_username="d_n_s_bot",
+        techs_map=techs,
+    )
+    assert parsed is not None
+    # Masuk dari sesi milik Anjelo (owner_uid="1433434314")
+    sent = asyncio.run(fwd._handle_parsed(parsed, owner_uid="1433434314"))
+    assert sent == 1
+    assert parsed["tech_name"] == "ANJELO MARTIN WEO"
+    assert parsed["tech_nik"] == "16060723"
+    call_kwargs = bot_mock.send_message.call_args.kwargs
+    assert call_kwargs["chat_id"] == 217411824
+    assert "ANJELO MARTIN WEO" in call_kwargs["text"]
+    assert "778899" in call_kwargs["text"]

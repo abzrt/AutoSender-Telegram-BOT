@@ -79,7 +79,7 @@ from config import (
 )
 from lensa_worker import LensaOntWorker, format_ont_report_html, normalize_internet_number
 from ops_worker import OpsAssignWorker, format_ops_order_summary_html
-from otp_forwarder import AutoOtpForwarder, load_otp_config, save_otp_config
+from otp_forwarder import AutoOtpForwarder, TechOtpLoginManager, load_otp_config, load_tech_otp_sessions, save_otp_config
 from provi_rekap import fetch_and_build_provi_rekap
 from wfm_worker import WfmFlowWorker, build_flow_summary_caption, unmask_caption_with_flow_data
 
@@ -122,7 +122,10 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     TECH_REG_STO,
     TECH_REG_DIV,
     OPS_STATUS_QUERY,
-) = range(30)
+    OTP_LINK_PHONE,
+    OTP_LINK_CODE,
+    OTP_LINK_2FA,
+) = range(33)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -1894,7 +1897,14 @@ def is_tech_allowed(update: Update, config: BotConfig, bot_data: dict[str, Any] 
     return is_admin(update, config, bot_data) or (get_tech_user(update, config) is not None)
 
 
-def build_tech_menu_keyboard(tech_info: dict[str, str] | None = None) -> InlineKeyboardMarkup:
+def _tech_otp_linked(update: Update, config: BotConfig) -> bool:
+    user = update.effective_user
+    if not user:
+        return False
+    return str(user.id) in load_tech_otp_sessions(config.schedules_file.parent)
+
+
+def build_tech_menu_keyboard(tech_info: dict[str, str] | None = None, *, otp_linked: bool = False) -> InlineKeyboardMarkup:
     """Menu terkunci khusus Teknisi (Assurance/Maintenance -> Assign INC; Provisioning -> Assign WO/AO/SC)."""
     div = str((tech_info or {}).get("division") or "").upper()
     is_prov = div == "PROVISIONING"
@@ -1908,11 +1918,17 @@ def build_tech_menu_keyboard(tech_info: dict[str, str] | None = None) -> InlineK
         if is_prov
         else InlineKeyboardButton("🔍 Cek Status Tiket (INC)", callback_data="ops:status:assur")
     )
+    otp_btn = (
+        InlineKeyboardButton("🔌 Putuskan Auto-OTP (Aktif)", callback_data="tech:otpunlink")
+        if otp_linked
+        else InlineKeyboardButton("🔗 Hubungkan Auto-OTP", callback_data="tech:otplink")
+    )
     return InlineKeyboardMarkup(
         [
             [assign_btn],
             [cek_btn],
             [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
+            [otp_btn],
         ]
     )
 
@@ -1920,6 +1936,7 @@ def build_tech_menu_keyboard(tech_info: dict[str, str] | None = None) -> InlineK
 def format_otp_menu(state_dir: Path, known_groups: dict[str, dict[str, str]]) -> tuple[str, InlineKeyboardMarkup]:
     cfg = load_otp_config(state_dir)
     techs = load_tech_users(state_dir)
+    linked_sessions = load_tech_otp_sessions(state_dir)
     enabled = bool(cfg.get("enabled", True))
     src_mode = str(cfg.get("source_mode") or "dns_only")
     dm_on = bool(cfg.get("send_to_tech_dm", True))
@@ -1928,10 +1945,15 @@ def format_otp_menu(state_dir: Path, known_groups: dict[str, dict[str, str]]) ->
     targets = [str(c) for c in (cfg.get("target_chat_ids") or [])]
     recent = cfg.get("recent") or []
 
+    linked_names = [
+        f"🟢 {html.escape(str((techs.get(u) or {}).get('name') or u))}"
+        for u in sorted(linked_sessions.keys())
+    ]
     lines = [
         "<b>🔐 Auto OTP Teknisi (Auto-Forward seperti TeleFeed)</b>\n",
         f"• Status Listener: {'🟢 <b>AKTIF</b>' if enabled else '🔴 <b>NONAKTIF</b>'}",
         f"• Sumber Bot: <b>{'@d_n_s_bot saja' if src_mode == 'dns_only' else 'Semua Bot Telegram'}</b>",
+        f"• Sesi Teknisi Terhubung ({len(linked_sessions)}): {', '.join(linked_names) if linked_names else '<i>belum ada</i>'}",
         f"• Kirim ke DM Teknisi (auto-match): {'✅ ON' if dm_on else '❌ OFF'}",
         f"• Broadcast Semua Teknisi (jika tanpa nama): {'✅ ON' if bcast_on else '❌ OFF'}",
         f"• Kirim ke Admin: {'✅ ON' if adm_on else '❌ OFF'}",
@@ -2436,7 +2458,7 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "Akses Anda khusus untuk:\n"
                 f"• <b>{assign_desc}</b> (terkunci ke profil &amp; STO Anda)\n"
                 "• <b>Ukur / Restart ONT</b>",
-                reply_markup=build_tech_menu_keyboard(tech_info),
+                reply_markup=build_tech_menu_keyboard(tech_info, otp_linked=_tech_otp_linked(update, config)),
             )
             return
         await deny_access(update, state_dir=config.schedules_file.parent)
@@ -4212,7 +4234,7 @@ async def wiz_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if config and not is_admin(update, config, context.bot_data):
         tech_info = get_tech_user(update, config)
         kb = (
-            build_tech_menu_keyboard(tech_info)
+            build_tech_menu_keyboard(tech_info, otp_linked=_tech_otp_linked(update, config))
             if tech_info is not None
             else InlineKeyboardMarkup([[InlineKeyboardButton("📝 Daftar / Verifikasi Teknisi", callback_data="techreg:start")]])
         )
@@ -4763,7 +4785,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         data == "menu:home"
         or data.startswith("prov:ont:doreboot:")
         or data.startswith("ops:page:")
-        or data in ("ops:resetfilter", "ops:backpicker", "ops:statusref", "sto:frompicker")
+        or data in ("ops:resetfilter", "ops:backpicker", "ops:statusref", "sto:frompicker", "tech:otpunlink")
         or data.startswith("ops:pick:")
         or data.startswith("ops:confirm:")
         or data.startswith("sto:tog:")
@@ -4794,7 +4816,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"• <b>{assign_desc}</b> (terkunci ke profil &amp; STO Anda)\n"
                 "• <b>Ukur / Restart ONT</b>",
                 parse_mode="HTML",
-                reply_markup=build_tech_menu_keyboard(tech_info),
+                reply_markup=build_tech_menu_keyboard(tech_info, otp_linked=_tech_otp_linked(update, config)),
             )
             return
         text = format_main_menu_text(update, config, len(scheduler.get_jobs()))
@@ -4808,6 +4830,26 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     parse_mode="HTML",
                     reply_markup=build_main_menu_keyboard(),
                 )
+        return
+
+    if data == "tech:otpunlink":
+        user = update.effective_user
+        if user:
+            fwd: AutoOtpForwarder | None = context.bot_data.get("otp_forwarder")
+            if fwd is not None:
+                fwd.stop_tech_listener(str(user.id))
+            else:
+                sess_all = load_tech_otp_sessions(config.schedules_file.parent)
+                sess_all.pop(str(user.id), None)
+                from otp_forwarder import save_tech_otp_sessions
+                save_tech_otp_sessions(config.schedules_file.parent, sess_all)
+            tech_info = get_tech_user(update, config) or {}
+            await query.edit_message_text(
+                "🔌 <b>Sesi Auto-OTP Anda sudah diputuskan.</b>\n"
+                "Bot tidak lagi memantau OTP dari akun Telegram Anda.",
+                parse_mode="HTML",
+                reply_markup=build_tech_menu_keyboard(tech_info, otp_linked=False),
+            )
         return
 
     if data == "otp:menu" or data in ("otp:toggle", "otp:togglesrc", "otp:toggledm", "otp:togglebcast", "otp:toggleadm", "otp:cleargroups") or data.startswith("otp:grp:"):
@@ -9168,6 +9210,121 @@ async def tech_reg_div(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     return ConversationHandler.END
 
 
+async def tech_otp_link_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Mulai alur hubungkan akun Telegram teknisi (opt-in) untuk Auto-Forward OTP @d_n_s_bot."""
+    query = update.callback_query
+    user = update.effective_user
+    if not query or not user:
+        return ConversationHandler.END
+    config: BotConfig = context.bot_data["config"]
+    if not is_tech_allowed(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+    await query.answer()
+    await query.edit_message_text(
+        "<b>🔗 Hubungkan Auto-OTP (Langkah 1/2 — Nomor HP)</b>\n\n"
+        "Fitur ini akan mem-forward OTP yang masuk dari <b>@d_n_s_bot</b> (tidak membaca chat pribadi lain).\n"
+        "Anda dapat memutus koneksi kapan saja lewat tombol <b>Putuskan Auto-OTP</b>.\n\n"
+        "Kirim <b>Nomor HP Telegram</b> Anda (contoh: <code>+628123456789</code> atau <code>08123456789</code>):",
+        parse_mode="HTML",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return OTP_LINK_PHONE
+
+
+async def tech_otp_receive_phone(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_user:
+        return OTP_LINK_PHONE
+    config: BotConfig = context.bot_data["config"]
+    if not is_tech_allowed(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+    mgr: TechOtpLoginManager | None = context.bot_data.get("otp_login_mgr")
+    if mgr is None:
+        mgr = TechOtpLoginManager(config.schedules_file.parent, config.tzinfo, context.bot_data.get("otp_forwarder"))
+        context.bot_data["otp_login_mgr"] = mgr
+    try:
+        await mgr.start_phone_login(str(update.effective_user.id), update.message.text.strip())
+    except Exception as exc:
+        await update.message.reply_html(
+            f"❌ <b>Gagal kirim kode login:</b> <code>{html.escape(str(exc))}</code>\n"
+            "Coba ketik ulang nomor HP Telegram Anda:",
+            reply_markup=build_cancel_keyboard(),
+        )
+        return OTP_LINK_PHONE
+
+    await update.message.reply_html(
+        "<b>📩 Hubungkan Auto-OTP (Langkah 2/2 — Kode Login)</b>\n\n"
+        "Telegram telah mengirim <b>kode login 5 digit</b> ke chat resmi <i>Telegram</i> Anda.\n"
+        "Ketik kode tersebut <b>dipisah spasi</b> agar tidak hangus oleh Telegram!\n"
+        "Contoh: <code>1 2 3 4 5</code>",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return OTP_LINK_CODE
+
+
+async def tech_otp_receive_code(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_user:
+        return OTP_LINK_CODE
+    config: BotConfig = context.bot_data["config"]
+    mgr: TechOtpLoginManager | None = context.bot_data.get("otp_login_mgr")
+    if mgr is None:
+        await update.message.reply_html("Sesi login kedaluwarsa. Klik 'Hubungkan Auto-OTP' lagi.")
+        return ConversationHandler.END
+    try:
+        res = await mgr.submit_code(str(update.effective_user.id), update.message.text.strip())
+    except Exception as exc:
+        await update.message.reply_html(
+            f"❌ <b>Kode tidak valid / gagal:</b> <code>{html.escape(str(exc))}</code>\n"
+            "Ketik ulang kode 5 digit dipisah spasi (misal: <code>1 2 3 4 5</code>):",
+            reply_markup=build_cancel_keyboard(),
+        )
+        return OTP_LINK_CODE
+
+    if res == "NEED_2FA":
+        await update.message.reply_html(
+            "🔐 Akun Anda menggunakan <b>Verifikasi 2 Langkah (2FA)</b>.\n"
+            "Ketik <b>Password 2FA</b> Telegram Anda:",
+            reply_markup=build_cancel_keyboard(),
+        )
+        return OTP_LINK_2FA
+
+    tech_info = get_tech_user(update, config) or {}
+    await update.message.reply_html(
+        "✅ <b>Auto-OTP Berhasil Dihubungkan!</b>\n"
+        "OTP dari <b>@d_n_s_bot</b> sekarang akan otomatis diteruskan lengkap dengan Nama &amp; NIK Anda.",
+        reply_markup=build_tech_menu_keyboard(tech_info, otp_linked=True),
+    )
+    return ConversationHandler.END
+
+
+async def tech_otp_receive_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_user:
+        return OTP_LINK_2FA
+    config: BotConfig = context.bot_data["config"]
+    mgr: TechOtpLoginManager | None = context.bot_data.get("otp_login_mgr")
+    if mgr is None:
+        await update.message.reply_html("Sesi login kedaluwarsa. Klik 'Hubungkan Auto-OTP' lagi.")
+        return ConversationHandler.END
+    try:
+        await mgr.submit_2fa_password(str(update.effective_user.id), update.message.text.strip())
+    except Exception as exc:
+        await update.message.reply_html(
+            f"❌ <b>Password 2FA salah:</b> <code>{html.escape(str(exc))}</code>\n"
+            "Ketik ulang Password 2FA Anda:",
+            reply_markup=build_cancel_keyboard(),
+        )
+        return OTP_LINK_2FA
+
+    tech_info = get_tech_user(update, config) or {}
+    await update.message.reply_html(
+        "✅ <b>Auto-OTP Berhasil Dihubungkan!</b>\n"
+        "OTP dari <b>@d_n_s_bot</b> sekarang akan otomatis diteruskan lengkap dengan Nama &amp; NIK Anda.",
+        reply_markup=build_tech_menu_keyboard(tech_info, otp_linked=True),
+    )
+    return ConversationHandler.END
+
+
 async def cmd_otpops(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Masukkan 6 digit kode OTP Google Authenticator untuk Lensa Ops (ops.tacc.id)."""
     if not update.message:
@@ -9347,6 +9504,10 @@ async def post_init(application: Application) -> None:
         bot=application.bot,
         get_admin_ids=lambda: get_all_admin_ids(config, application.bot_data),
         get_tech_users=lambda: load_tech_users(config.schedules_file.parent),
+    )
+    application.bot_data["otp_forwarder"] = otp_fwd
+    application.bot_data["otp_login_mgr"] = TechOtpLoginManager(
+        config.schedules_file.parent, config.tzinfo, otp_fwd
     )
     t_otp = asyncio.create_task(otp_fwd.run_forever())
     application.bot_data["bg_tasks"] = [t_wfm, t_psb, t_assur, t_lensa, t_ops, t_otp]
@@ -9547,6 +9708,7 @@ def main() -> None:
             CommandHandler(["wo", "ao", "sc"], cmd_wo),
             CallbackQueryHandler(chk_add_start, pattern=r"^chk:add:(provisioning|assurance|maintenance)$"),
             CallbackQueryHandler(tech_add_start, pattern=r"^tech:add$"),
+            CallbackQueryHandler(tech_otp_link_start, pattern=r"^tech:otplink$"),
             CallbackQueryHandler(tech_reg_start, pattern=r"^techreg:start$"),
         ],
         states={
@@ -9673,6 +9835,15 @@ def main() -> None:
             TECH_REG_DIV: [
                 CallbackQueryHandler(tech_reg_div, pattern=r"^techreg:div:.+$"),
             ],
+            OTP_LINK_PHONE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, tech_otp_receive_phone),
+            ],
+            OTP_LINK_CODE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, tech_otp_receive_code),
+            ],
+            OTP_LINK_2FA: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, tech_otp_receive_2fa),
+            ],
         },
         fallbacks=[
             CallbackQueryHandler(wiz_cancel, pattern=r"^wiz:cancel$"),
@@ -9680,7 +9851,7 @@ def main() -> None:
             CommandHandler(["start", "help", "menu"], wiz_fallback_menu),
             CallbackQueryHandler(
                 wiz_fallback_callback,
-                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|status:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:add$)tech:|(?!techreg:)techreg:)",
+                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|status:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:(?:add|otplink)$)tech:|(?!techreg:)techreg:)",
             ),
         ],
         allow_reentry=True,

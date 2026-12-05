@@ -60,6 +60,37 @@ def save_otp_config(state_dir: Path, cfg: dict[str, Any]) -> None:
         logger.warning("Gagal menyimpan otp_forward_config.json: %s", exc)
 
 
+def load_tech_otp_sessions(state_dir: Path) -> dict[str, dict[str, str]]:
+    """Muat sesi Telethon per teknisi (opt-in) untuk auto-forward OTP pribadi."""
+    path = state_dir / "tech_otp_sessions.json"
+    if not path.exists():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return {
+                str(k).strip(): {
+                    "phone": str(v.get("phone") or "").strip(),
+                    "session": str(v.get("session") or "").strip(),
+                    "connected_at": str(v.get("connected_at") or "").strip(),
+                }
+                for k, v in loaded.items()
+                if isinstance(v, dict) and str(v.get("session") or "").strip()
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def save_tech_otp_sessions(state_dir: Path, data: dict[str, dict[str, str]]) -> None:
+    path = state_dir / "tech_otp_sessions.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Gagal menyimpan tech_otp_sessions.json: %s", exc)
+
+
 def _extract_otp_code(text: str) -> str:
     """Ambil kode OTP 4-8 digit yang paling relevan (hindari tahun, nomor HP, atau ID pelanggan)."""
     raw = str(text or "")
@@ -249,13 +280,28 @@ class AutoOtpForwarder:
         self.get_admin_ids = get_admin_ids
         self.get_tech_users = get_tech_users
         self._dedup: dict[str, float] = {}
+        self._tech_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._self_bot_username: str = ""
 
-    async def _handle_parsed(self, parsed: dict[str, str]) -> int:
+    async def _handle_parsed(self, parsed: dict[str, str], *, owner_uid: str = "") -> int:
         cfg = load_otp_config(self.state_dir)
         if not cfg.get("enabled", True):
             return 0
 
-        dedup_key = f"{parsed.get('bot_username') or parsed.get('bot_name')}:{parsed.get('code')}"
+        if owner_uid:
+            owner_info = self.get_tech_users().get(str(owner_uid)) or {}
+            if not parsed.get("tech_uid"):
+                parsed["tech_uid"] = str(owner_uid)
+            if not parsed.get("tech_name") and owner_info.get("name"):
+                parsed["tech_name"] = str(owner_info["name"])
+            if not parsed.get("tech_nik") and owner_info.get("nik"):
+                parsed["tech_nik"] = str(owner_info["nik"])
+            if not parsed.get("tech_sto") and owner_info.get("sto"):
+                parsed["tech_sto"] = str(owner_info["sto"])
+            if not parsed.get("tech_division") and owner_info.get("division"):
+                parsed["tech_division"] = str(owner_info["division"])
+
+        dedup_key = f"{owner_uid}:{parsed.get('bot_username') or parsed.get('bot_name')}:{parsed.get('code')}"
         now_ts = time.time()
         if now_ts - self._dedup.get(dedup_key, 0.0) < 30.0:
             return 0
@@ -266,14 +312,16 @@ class AutoOtpForwarder:
 
         recipients: list[int] = []
         t_uid = parsed.get("tech_uid") or ""
-        if cfg.get("send_to_tech_dm", True) and t_uid.lstrip("-").isdigit():
-            recipients.append(int(t_uid))
-        elif cfg.get("broadcast_all_techs", True) and not t_uid:
-            for reg_uid in self.get_tech_users().keys():
-                if str(reg_uid).lstrip("-").isdigit():
-                    ir = int(reg_uid)
-                    if ir not in recipients:
-                        recipients.append(ir)
+        # Jika OTP berasal dari akun utama (bukan sesi pribadi teknisi tsb), kirim ke DM teknisi
+        if not owner_uid:
+            if cfg.get("send_to_tech_dm", True) and t_uid.lstrip("-").isdigit():
+                recipients.append(int(t_uid))
+            elif cfg.get("broadcast_all_techs", True) and not t_uid:
+                for reg_uid in self.get_tech_users().keys():
+                    if str(reg_uid).lstrip("-").isdigit():
+                        ir = int(reg_uid)
+                        if ir not in recipients:
+                            recipients.append(ir)
         for cid in cfg.get("target_chat_ids") or []:
             try:
                 ic = int(cid)
@@ -317,31 +365,24 @@ class AutoOtpForwarder:
         )
         return sent
 
-    async def run_forever(self) -> None:
-        """Jalankan Telethon listener dengan auto-reconnect."""
+    async def _run_single_session(self, session_str: str, *, owner_uid: str = "") -> None:
         api_id_raw = os.getenv("TG_API_ID", "").strip()
         api_hash = os.getenv("TG_API_HASH", "").strip()
-        session_str = os.getenv("TG_STRING_SESSION", "").strip()
         if not (api_id_raw and api_hash and session_str):
-            logger.info("[AUTO-OTP] Telethon belum dikonfigurasi, listener Auto-OTP tidak dijalankan.")
             return
 
         from telethon import TelegramClient, events
         from telethon.sessions import StringSession
 
-        self_bot_username = ""
-        try:
-            me_bot = await self.bot.get_me()
-            self_bot_username = str(getattr(me_bot, "username", "") or "").lower()
-        except Exception:
-            pass
-
+        label = f"teknisi:{owner_uid}" if owner_uid else "utama"
         while True:
             client = TelegramClient(StringSession(session_str), int(api_id_raw), api_hash)
             try:
                 await client.connect()
                 if not await client.is_user_authorized():
-                    logger.warning("[AUTO-OTP] TG_STRING_SESSION belum terotorisasi, retry 60 detik.")
+                    logger.warning("[AUTO-OTP:%s] Sesi belum terotorisasi, berhenti/retry 60 detik.", label)
+                    if owner_uid:
+                        return
                     await asyncio.sleep(60)
                     continue
 
@@ -360,7 +401,7 @@ class AutoOtpForwarder:
                         is_dns = s_uname.lower() == "d_n_s_bot"
                         if not is_dns and (not sender or not getattr(sender, "bot", False)):
                             return
-                        if self_bot_username and s_uname.lower() == self_bot_username:
+                        if self._self_bot_username and s_uname.lower() == self._self_bot_username:
                             return
                         if str(cfg.get("source_mode") or "dns_only") == "dns_only" and not is_dns:
                             return
@@ -374,11 +415,11 @@ class AutoOtpForwarder:
                             techs_map=self.get_tech_users(),
                         )
                         if parsed:
-                            await self._handle_parsed(parsed)
+                            await self._handle_parsed(parsed, owner_uid=owner_uid)
                     except Exception as exc:
-                        logger.warning("[AUTO-OTP] Error memproses pesan masuk: %s", exc)
+                        logger.warning("[AUTO-OTP:%s] Error memproses pesan masuk: %s", label, exc)
 
-                logger.info("[AUTO-OTP] Listener Telethon aktif memantau OTP dari semua bot Telegram.")
+                logger.info("[AUTO-OTP:%s] Listener Telethon aktif memantau OTP.", label)
                 await client.run_until_disconnected()
             except asyncio.CancelledError:
                 try:
@@ -387,9 +428,149 @@ class AutoOtpForwarder:
                     pass
                 raise
             except Exception as exc:
-                logger.warning("[AUTO-OTP] Listener terputus (%s), reconnect dalam 15 detik...", exc)
+                logger.warning("[AUTO-OTP:%s] Listener terputus (%s), reconnect 15 detik...", label, exc)
                 try:
                     await client.disconnect()
                 except Exception:
                     pass
                 await asyncio.sleep(15)
+
+    def start_tech_listener(self, uid: str, session_str: str) -> None:
+        uid_s = str(uid).strip()
+        old = self._tech_tasks.pop(uid_s, None)
+        if old and not old.done():
+            old.cancel()
+        if session_str:
+            self._tech_tasks[uid_s] = asyncio.create_task(
+                self._run_single_session(session_str, owner_uid=uid_s)
+            )
+
+    def stop_tech_listener(self, uid: str) -> bool:
+        uid_s = str(uid).strip()
+        old = self._tech_tasks.pop(uid_s, None)
+        if old and not old.done():
+            old.cancel()
+        sessions = load_tech_otp_sessions(self.state_dir)
+        removed = uid_s in sessions
+        if removed:
+            sessions.pop(uid_s, None)
+            save_tech_otp_sessions(self.state_dir, sessions)
+        return removed
+
+    async def run_forever(self) -> None:
+        """Jalankan listener utama + semua sesi teknisi terhubung dengan auto-reconnect."""
+        try:
+            me_bot = await self.bot.get_me()
+            self._self_bot_username = str(getattr(me_bot, "username", "") or "").lower()
+        except Exception:
+            pass
+
+        for uid_s, sinfo in load_tech_otp_sessions(self.state_dir).items():
+            if sinfo.get("session"):
+                self.start_tech_listener(uid_s, sinfo["session"])
+
+        session_str = os.getenv("TG_STRING_SESSION", "").strip()
+        try:
+            if session_str:
+                await self._run_single_session(session_str, owner_uid="")
+            else:
+                logger.info("[AUTO-OTP] TG_STRING_SESSION utama kosong, hanya menjalankan sesi per-teknisi.")
+                while True:
+                    await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            for t in list(self._tech_tasks.values()):
+                if not t.done():
+                    t.cancel()
+            raise
+
+
+class TechOtpLoginManager:
+    """Alur login Telethon interaktif (Nomor HP -> Kode 5 digit -> opsional 2FA) untuk tiap teknisi."""
+
+    def __init__(self, state_dir: Path, tz: Any, forwarder: AutoOtpForwarder | None = None) -> None:
+        self.state_dir = state_dir
+        self.tz = tz
+        self.forwarder = forwarder
+        self._pending: dict[str, dict[str, Any]] = {}
+
+    async def cancel(self, uid: str) -> None:
+        entry = self._pending.pop(str(uid), None)
+        if entry and entry.get("client"):
+            try:
+                await entry["client"].disconnect()
+            except Exception:
+                pass
+
+    async def start_phone_login(self, uid: str, phone: str) -> None:
+        api_id_raw = os.getenv("TG_API_ID", "").strip()
+        api_hash = os.getenv("TG_API_HASH", "").strip()
+        if not (api_id_raw and api_hash):
+            raise RuntimeError("TG_API_ID / TG_API_HASH belum dikonfigurasi di server.")
+        clean_phone = re.sub(r"[^\d+]", "", str(phone or "").strip())
+        if clean_phone.startswith("08"):
+            clean_phone = "+62" + clean_phone[1:]
+        elif clean_phone.startswith("62"):
+            clean_phone = "+" + clean_phone
+        if not clean_phone.startswith("+") or len(clean_phone) < 10:
+            raise ValueError("Format nomor HP tidak valid. Contoh: +628123456789")
+
+        await self.cancel(uid)
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+
+        client = TelegramClient(StringSession(), int(api_id_raw), api_hash)
+        await client.connect()
+        sent = await client.send_code_request(clean_phone)
+        self._pending[str(uid)] = {
+            "client": client,
+            "phone": clean_phone,
+            "phone_code_hash": sent.phone_code_hash,
+        }
+
+    async def _finalize(self, uid: str, entry: dict[str, Any]) -> None:
+        client = entry["client"]
+        session_str = client.session.save()
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        self._pending.pop(str(uid), None)
+        sessions = load_tech_otp_sessions(self.state_dir)
+        sessions[str(uid)] = {
+            "phone": str(entry.get("phone") or ""),
+            "session": session_str,
+            "connected_at": datetime.now(self.tz).isoformat(timespec="seconds"),
+        }
+        save_tech_otp_sessions(self.state_dir, sessions)
+        if self.forwarder is not None:
+            self.forwarder.start_tech_listener(str(uid), session_str)
+
+    async def submit_code(self, uid: str, raw_code: str) -> str:
+        entry = self._pending.get(str(uid))
+        if not entry:
+            raise RuntimeError("Sesi login kedaluwarsa. Klik 'Hubungkan Auto-OTP' lagi.")
+        code = re.sub(r"\D", "", str(raw_code or ""))
+        if len(code) < 4:
+            raise ValueError("Kode login harus berisi 5 digit angka (boleh dipisah spasi, misal: 1 2 3 4 5).")
+        from telethon.errors import SessionPasswordNeededError
+
+        client = entry["client"]
+        try:
+            await client.sign_in(
+                phone=entry["phone"],
+                code=code,
+                phone_code_hash=entry["phone_code_hash"],
+            )
+        except SessionPasswordNeededError:
+            return "NEED_2FA"
+        await self._finalize(uid, entry)
+        return "OK"
+
+    async def submit_2fa_password(self, uid: str, password: str) -> str:
+        entry = self._pending.get(str(uid))
+        if not entry:
+            raise RuntimeError("Sesi login kedaluwarsa. Klik 'Hubungkan Auto-OTP' lagi.")
+        client = entry["client"]
+        await client.sign_in(password=str(password or ""))
+        await self._finalize(uid, entry)
+        return "OK"
