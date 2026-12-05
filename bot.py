@@ -79,6 +79,7 @@ from config import (
 )
 from lensa_worker import LensaOntWorker, format_ont_report_html, normalize_internet_number
 from ops_worker import OpsAssignWorker, format_ops_order_summary_html
+from otp_forwarder import AutoOtpForwarder, load_otp_config, save_otp_config
 from provi_rekap import fetch_and_build_provi_rekap
 from wfm_worker import WfmFlowWorker, build_flow_summary_caption, unmask_caption_with_flow_data
 
@@ -248,6 +249,7 @@ def build_autosender_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("💾 Backup Data", callback_data="menu:backup"),
                 InlineKeyboardButton("🎛️ Filter STO", callback_data="sto:menu"),
             ],
+            [InlineKeyboardButton("🔐 Auto OTP Teknisi", callback_data="otp:menu")],
             [
                 InlineKeyboardButton("🆔 Cek Chat ID", callback_data="menu:chatid"),
                 InlineKeyboardButton("🔄 Reload", callback_data="menu:reload"),
@@ -1913,6 +1915,62 @@ def build_tech_menu_keyboard(tech_info: dict[str, str] | None = None) -> InlineK
             [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
         ]
     )
+
+
+def format_otp_menu(state_dir: Path, known_groups: dict[str, dict[str, str]]) -> tuple[str, InlineKeyboardMarkup]:
+    cfg = load_otp_config(state_dir)
+    enabled = bool(cfg.get("enabled", True))
+    dm_on = bool(cfg.get("send_to_tech_dm", True))
+    adm_on = bool(cfg.get("send_to_admins", True))
+    targets = [str(c) for c in (cfg.get("target_chat_ids") or [])]
+    recent = cfg.get("recent") or []
+
+    lines = [
+        "<b>🔐 Auto OTP Teknisi (Semua Bot Telegram)</b>\n",
+        f"• Status Listener: {'🟢 <b>AKTIF</b>' if enabled else '🔴 <b>NONAKTIF</b>'}",
+        f"• Kirim ke DM Teknisi: {'✅ ON' if dm_on else '❌ OFF'}",
+        f"• Kirim ke Admin: {'✅ ON' if adm_on else '❌ OFF'}",
+    ]
+    if targets:
+        tgt_names = [f"<code>{html.escape(c)}</code> ({html.escape(str((known_groups.get(c) or {}).get('title') or 'Chat'))})" for c in targets]
+        lines.append(f"• Grup Tujuan Tambahan: {', '.join(tgt_names)}")
+    else:
+        lines.append("• Grup Tujuan Tambahan: <i>(belum dipilih)</i>")
+
+    if recent:
+        lines.append("\n<b>📜 5 OTP Terakhir:</b>")
+        for r in recent[:5]:
+            lines.append(
+                f"• <code>{html.escape(str(r.get('time') or '-'))}</code> | "
+                f"🤖 {html.escape(str(r.get('bot') or '-'))} | "
+                f"👷 {html.escape(str(r.get('tech') or '-'))} | "
+                f"🔑 <code>{html.escape(str(r.get('code') or '-'))}</code>"
+            )
+    else:
+        lines.append("\n<i>Belum ada OTP yang diteruskan.</i>")
+
+    buttons: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton("🔴 Matikan Auto OTP" if enabled else "🟢 Aktifkan Auto OTP", callback_data="otp:toggle")],
+        [
+            InlineKeyboardButton(f"👷 DM Teknisi: {'ON' if dm_on else 'OFF'}", callback_data="otp:toggledm"),
+            InlineKeyboardButton(f"👑 Admin: {'ON' if adm_on else 'OFF'}", callback_data="otp:toggleadm"),
+        ],
+    ]
+    for cid_str, ginfo in sorted(known_groups.items(), key=lambda kv: (kv[1].get("title") or "").lower())[:8]:
+        if str(ginfo.get("type") or "") not in ("group", "supergroup", "channel"):
+            continue
+        mark = "✅" if cid_str in targets else "⬜"
+        gtitle = str(ginfo.get("title") or cid_str)[:26]
+        buttons.append([InlineKeyboardButton(f"{mark} Grup: {gtitle}", callback_data=f"otp:grp:{cid_str}")])
+    if targets:
+        buttons.append([InlineKeyboardButton("🗑️ Hapus Semua Grup Tujuan", callback_data="otp:cleargroups")])
+    buttons.append(
+        [
+            InlineKeyboardButton("⬅️ Kembali ke Setting", callback_data="menu:setting"),
+            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
 
 def format_techs_menu(state_dir: Path) -> tuple[str, InlineKeyboardMarkup]:
@@ -4721,6 +4779,38 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     parse_mode="HTML",
                     reply_markup=build_main_menu_keyboard(),
                 )
+        return
+
+    if data == "otp:menu" or data in ("otp:toggle", "otp:toggledm", "otp:toggleadm", "otp:cleargroups") or data.startswith("otp:grp:"):
+        state_dir = config.schedules_file.parent
+        cfg_otp = load_otp_config(state_dir)
+        if data == "otp:toggle":
+            cfg_otp["enabled"] = not bool(cfg_otp.get("enabled", True))
+            save_otp_config(state_dir, cfg_otp)
+        elif data == "otp:toggledm":
+            cfg_otp["send_to_tech_dm"] = not bool(cfg_otp.get("send_to_tech_dm", True))
+            save_otp_config(state_dir, cfg_otp)
+        elif data == "otp:toggleadm":
+            cfg_otp["send_to_admins"] = not bool(cfg_otp.get("send_to_admins", True))
+            save_otp_config(state_dir, cfg_otp)
+        elif data == "otp:cleargroups":
+            cfg_otp["target_chat_ids"] = []
+            save_otp_config(state_dir, cfg_otp)
+        elif data.startswith("otp:grp:"):
+            cid_t = data.split(":", 2)[2].strip()
+            cur_list = [str(c) for c in (cfg_otp.get("target_chat_ids") or [])]
+            if cid_t in cur_list:
+                cur_list.remove(cid_t)
+            else:
+                cur_list.append(cid_t)
+            cfg_otp["target_chat_ids"] = cur_list
+            save_otp_config(state_dir, cfg_otp)
+        txt, markup = format_otp_menu(state_dir, context.bot_data.get("known_groups", {}))
+        try:
+            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
         return
 
     if data == "tech:menu":
@@ -9216,7 +9306,15 @@ async def post_init(application: Application) -> None:
             await asyncio.sleep(300)
 
     t_assur = asyncio.create_task(_assur_auto_sync_loop())
-    application.bot_data["bg_tasks"] = [t_wfm, t_psb, t_assur, t_lensa, t_ops]
+    otp_fwd = AutoOtpForwarder(
+        state_dir=config.schedules_file.parent,
+        tz=config.tzinfo,
+        bot=application.bot,
+        get_admin_ids=lambda: get_all_admin_ids(config, application.bot_data),
+        get_tech_users=lambda: load_tech_users(config.schedules_file.parent),
+    )
+    t_otp = asyncio.create_task(otp_fwd.run_forever())
+    application.bot_data["bg_tasks"] = [t_wfm, t_psb, t_assur, t_lensa, t_ops, t_otp]
     start_ading_http_bridge(application, asyncio.get_running_loop())
     ensure_schedules_file(config.schedules_file)
     jobs = load_schedules(config.schedules_file)
