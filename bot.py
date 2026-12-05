@@ -5654,15 +5654,15 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             )
         return
 
-    if data in ("assur:closing", "assur:closing:detail", "assur:closing:refresh", "assur:closing:detail:refresh", "assur:closing:send"):
+    if data in ("assur:closing", "assur:closing:detail", "assur:closing:refresh", "assur:closing:detail:refresh", "assur:closing:send", "assur:closing:detail:send"):
         is_detail = "detail" in data
         force_live = "refresh" in data
-        if data == "assur:closing:send":
+        if data in ("assur:closing:send", "assur:closing:detail:send"):
             chat = update.effective_chat
             if chat:
                 rep = await fetch_assurance_closing_report(
                     config.tzinfo,
-                    detail=True,
+                    detail=is_detail,
                     state_dir=config.schedules_file.parent,
                     force_refresh=True,
                 )
@@ -5712,7 +5712,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                             InlineKeyboardButton("🔄 Refresh", callback_data=refresh_cb),
                             toggle_btn,
                         ],
-                        [InlineKeyboardButton("📤 Kirim ke Chat Ini", callback_data="assur:closing:send")],
+                        [InlineKeyboardButton("📤 Kirim ke Chat Ini", callback_data="assur:closing:detail:send" if is_detail else "assur:closing:send")],
                         [
                             InlineKeyboardButton("⬅️ Kembali ke Assurance", callback_data="menu:assurance"),
                             InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
