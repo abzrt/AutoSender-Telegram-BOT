@@ -4265,11 +4265,25 @@ async def wiz_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
             "❌ Proses dibatalkan.",
             reply_markup=kb,
         )
+        if config and getattr(context, "bot", None) and update.effective_chat and update.callback_query.message:
+            await replace_previous_wo_messages(
+                context.bot,
+                config.schedules_file.parent,
+                f"MAIN_MENU:{update.effective_chat.id}",
+                [{"chat_id": update.effective_chat.id, "message_id": update.callback_query.message.message_id}],
+            )
     elif update.message:
-        await update.message.reply_text(
+        sent_c = await update.message.reply_text(
             "❌ Proses dibatalkan.",
             reply_markup=kb,
         )
+        if config and getattr(context, "bot", None) and update.effective_chat and getattr(sent_c, "message_id", None):
+            await replace_previous_wo_messages(
+                context.bot,
+                config.schedules_file.parent,
+                f"MAIN_MENU:{update.effective_chat.id}",
+                [{"chat_id": update.effective_chat.id, "message_id": sent_c.message_id}],
+            )
     return ConversationHandler.END
 
 
@@ -4837,10 +4851,24 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 parse_mode="HTML",
                 reply_markup=build_tech_menu_keyboard(tech_info, otp_linked=_tech_otp_linked(update, config)),
             )
+            if getattr(context, "bot", None) and update.effective_chat and query.message:
+                await replace_previous_wo_messages(
+                    context.bot,
+                    config.schedules_file.parent,
+                    f"MAIN_MENU:{update.effective_chat.id}",
+                    [{"chat_id": update.effective_chat.id, "message_id": query.message.message_id}],
+                )
             return
         text = format_main_menu_text(update, config, len(scheduler.get_jobs()))
         try:
             await query.edit_message_text(text, parse_mode="HTML", reply_markup=build_main_menu_keyboard())
+            if getattr(context, "bot", None) and update.effective_chat and query.message:
+                await replace_previous_wo_messages(
+                    context.bot,
+                    config.schedules_file.parent,
+                    f"MAIN_MENU:{update.effective_chat.id}",
+                    [{"chat_id": update.effective_chat.id, "message_id": query.message.message_id}],
+                )
         except BadRequest:
             if update.effective_chat:
                 sent_fb = await context.bot.send_message(
