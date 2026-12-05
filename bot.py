@@ -2452,7 +2452,7 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             t_sto = tech_info.get("sto") or "-"
             t_div = tech_info.get("division") or "-"
             assign_desc = "Assign WO / AO / SC" if t_div == "PROVISIONING" else "Assign INC"
-            await update.message.reply_html(
+            sent_t = await update.message.reply_html(
                 f"<b>👷 Menu Teknisi — {html.escape(t_lbl)}</b>\n"
                 f"🪪 NIK: <code>{html.escape(t_nik)}</code> | 🏢 STO: <b>{html.escape(t_sto)}</b> | 📂 <b>{html.escape(t_div)}</b>\n\n"
                 "Akses Anda khusus untuk:\n"
@@ -2460,12 +2460,26 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 "• <b>Ukur / Restart ONT</b>",
                 reply_markup=build_tech_menu_keyboard(tech_info, otp_linked=_tech_otp_linked(update, config)),
             )
+            if getattr(context, "bot", None) and update.effective_chat and getattr(sent_t, "message_id", None):
+                await replace_previous_wo_messages(
+                    context.bot,
+                    config.schedules_file.parent,
+                    f"MAIN_MENU:{update.effective_chat.id}",
+                    [{"chat_id": update.effective_chat.id, "message_id": sent_t.message_id}],
+                )
             return
         await deny_access(update, state_dir=config.schedules_file.parent)
         return
     scheduler: AsyncIOScheduler = context.bot_data["scheduler"]
     text = format_main_menu_text(update, config, len(scheduler.get_jobs()))
-    await update.message.reply_html(text, reply_markup=build_main_menu_keyboard())
+    sent_m = await update.message.reply_html(text, reply_markup=build_main_menu_keyboard())
+    if getattr(context, "bot", None) and update.effective_chat and getattr(sent_m, "message_id", None):
+        await replace_previous_wo_messages(
+            context.bot,
+            config.schedules_file.parent,
+            f"MAIN_MENU:{update.effective_chat.id}",
+            [{"chat_id": update.effective_chat.id, "message_id": sent_m.message_id}],
+        )
 
 
 async def cmd_admins(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4829,12 +4843,19 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             await query.edit_message_text(text, parse_mode="HTML", reply_markup=build_main_menu_keyboard())
         except BadRequest:
             if update.effective_chat:
-                await context.bot.send_message(
+                sent_fb = await context.bot.send_message(
                     chat_id=update.effective_chat.id,
                     text=text,
                     parse_mode="HTML",
                     reply_markup=build_main_menu_keyboard(),
                 )
+                if getattr(sent_fb, "message_id", None):
+                    await replace_previous_wo_messages(
+                        context.bot,
+                        config.schedules_file.parent,
+                        f"MAIN_MENU:{update.effective_chat.id}",
+                        [{"chat_id": update.effective_chat.id, "message_id": sent_fb.message_id}],
+                    )
         return
 
     if data == "tech:otpunlink":
