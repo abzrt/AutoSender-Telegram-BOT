@@ -136,13 +136,27 @@ def parse_pt_satu_message(
 
     nama_cust = _field(r"Nama\s+(?:Pelanggan|Costumer|Customer)\s*:\s*([^\r\n]+)")
     no_inet = _clean_dash(_field(r"(?:Id\s+Pelanggan|No\.?\s*Internet|Internet)\s*:\s*([^\r\n]+)"))
-    odp = _clean_dash(_field(r"ODP\s*:\s*([^\r\n]+)")).upper()
+    odp = _clean_dash(_field(r"(?:Summary\s+)?ODP\s*:\s*([^\r\n]+)")).upper()
     paket = _clean_dash(_field(r"(?:Package|Paket)\s*:\s*([^\r\n]+)"))
-    alamat = _clean_dash(_field(r"Alamat(?:\s+Instalasi)?\s*:\s*([^\r\n]+)"))
+    alamat_m = re.search(
+        r"Alamat(?:\s+Instalasi)?\s*:\s*([\s\S]*?)(?=\r?\n\s*(?:[◾▪•👉🗓📆📍📝🕵]|No\.?\s*HP|CP|Contact|Booking|Koordinat|Catatan|Assigned|\r?\n)|\Z)",
+        raw,
+        re.IGNORECASE,
+    )
+    alamat = _clean_dash(" ".join(ln.strip() for ln in alamat_m.group(1).splitlines() if ln.strip())) if alamat_m else ""
     cp = _clean_dash(_field(r"(?:No\.?\s*HP|CP(?:\s+Pelanggan)?|Contact)\s*:\s*([^\r\n]+)"))
     booking_date = _clean_dash(_field(r"(?:Booking\s+Date|Tanggal\s+PI|Tgl\s+PI)\s*:\s*([^\r\n]+)"))
     status_booking = _clean_dash(_field(r"(?:Status\s+Booking|Status)\s*:\s*([^\r\n]+)"))
     onu_sn_pt1 = _clean_dash(_field(r"(?:ONU\s*SN|SN\s*ONT|SN)\s*:\s*([^\r\n]+)")).upper()
+    if not onu_sn_pt1:
+        sn_line_m = re.search(
+            r"^\s*([0-9A-F]{16}|(?:ZTEG|HWTC|FHTT|ALCL|GPON)[A-Z0-9]{8,14})\s*$",
+            raw,
+            re.MULTILINE,
+        )
+        if sn_line_m:
+            onu_sn_pt1 = sn_line_m.group(1).strip().upper()
+    valins_id_pt1 = _clean_dash(_field(r"Valins\s+ID\s*:\s*([^\r\n]+)"))
     qr_odp_pt1 = _clean_dash(_field(r"QR[\s\-]*(?:Code\s+)?ODP\s*:\s*([^\r\n]+)"))
     qr_pel_pt1 = _clean_dash(_field(r"QR[\s\-]*(?:Code\s+)?(?:Pelanggan|Dropcore)\s*:\s*([^\r\n]+)"))
 
@@ -176,6 +190,7 @@ def parse_pt_satu_message(
         "qr_pelanggan": qr_pel_pt1,
         "qr_odp": qr_odp_pt1,
         "_odp": odp,
+        "_valins_id": valins_id_pt1,
         "_sender_id": "" if sender_is_bot else str(sender_id or "").strip(),
         "_sender_name": "" if sender_is_bot else str(sender_name or "").strip(),
         "_ts": msg_dt.timestamp() if msg_dt else 0.0,
@@ -297,6 +312,7 @@ def merge_pt1_and_sonic(
         "qr_pelanggan",
         "qr_odp",
         "_odp",
+        "_valins_id",
     )
     by_order: dict[str, dict[str, Any]] = {}
     for row in sorted(pt1_rows, key=lambda x: float(x.get("_ts") or 0)):
@@ -319,14 +335,20 @@ def merge_pt1_and_sonic(
                 if not prev.get(fk) and item.get(fk):
                     prev[fk] = item[fk]
 
+    sonic_by_valins: dict[str, list[dict[str, Any]]] = {}
     sonic_by_odp: dict[str, list[dict[str, Any]]] = {}
     sonic_by_hsi: dict[str, list[dict[str, Any]]] = {}
     for s in sonic_rows:
+        vid = str(s.get("valins_id") or "").strip()
+        if vid:
+            sonic_by_valins.setdefault(vid, []).append(s)
         odp = str(s.get("odp") or "").upper()
         if odp:
             sonic_by_odp.setdefault(odp, []).append(s)
         for hsi in (s.get("hsi_map") or {}):
             sonic_by_hsi.setdefault(str(hsi).strip(), []).append(s)
+    for lst in sonic_by_valins.values():
+        lst.sort(key=lambda x: float(x.get("_ts") or 0))
     for lst in sonic_by_odp.values():
         lst.sort(key=lambda x: float(x.get("_ts") or 0))
     for lst in sonic_by_hsi.values():
@@ -337,12 +359,17 @@ def merge_pt1_and_sonic(
         if not row.get("nik") and nik_lookup:
             row["nik"] = nik_lookup.get(str(row.get("nama_teknisi") or "").upper(), "")
 
+        vid = str(row.get("_valins_id") or "").strip()
         inet = str(row.get("no_internet") or "").strip()
         odp = str(row.get("_odp") or "").upper()
         pt_ts = float(row.get("_ts") or 0)
 
-        # Prioritas 1: cocok No.Internet di tabel port_odp SONIC; Prioritas 2: cocok ODP
-        candidates = (sonic_by_hsi.get(inet, []) if inet else []) or (sonic_by_odp.get(odp, []) if odp else [])
+        # Prioritas 1: cocok Valins ID persis; Prioritas 2: No.Internet; Prioritas 3: ODP
+        candidates = (
+            (sonic_by_valins.get(vid, []) if vid else [])
+            or (sonic_by_hsi.get(inet, []) if inet else [])
+            or (sonic_by_odp.get(odp, []) if odp else [])
+        )
         matched_sonic: dict[str, Any] | None = None
         if candidates:
             after = [c for c in candidates if float(c.get("_ts") or 0) >= pt_ts]
