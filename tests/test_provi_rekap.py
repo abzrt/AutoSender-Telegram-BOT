@@ -187,3 +187,26 @@ def test_new_wo_replying_to_another_wo_keeps_own_row() -> None:
     assert len(merged) == 2
     assert {r["wonum"] for r in merged} == {"WO067574152", "WO067594084"}
     assert {r["no_order"] for r in merged} == {"AOi4261031033657382d2e920", "AOi4261101080815950b90b20"}
+
+
+def test_filter_only_7_allowed_provi_technicians() -> None:
+    tz = ZoneInfo("Asia/Makassar")
+    ok_msg = parse_pt_satu_message(
+        "WO069111111\nNama Pelanggan: BUDI",
+        datetime(2026, 11, 10, 9, 0, tzinfo=tz),
+        sender_id="6122512096",  # ANDI MUHAMMAD RAJAB (SNY)
+        sender_name="Rajab",
+    )
+    other_msg = parse_pt_satu_message(
+        "WO069222222\nTeknisi: TEKNISI LAIN (99999999)\nNama Pelanggan: ORANG LAIN",
+        datetime(2026, 11, 10, 9, 5, tzinfo=tz),
+        sender_id="1111111111",
+        sender_name="Orang Lain",
+    )
+    assert ok_msg is not None and other_msg is not None
+    merged = merge_pt1_and_sonic([ok_msg, other_msg], [])
+    assert len(merged) == 1
+    assert merged[0]["wonum"] == "WO069111111"
+    assert merged[0]["nik"] == "16961127"
+    assert merged[0]["nama_teknisi"] == "ANDI MUHAMMAD RAJAB"
+    assert merged[0]["sto"] == "SNY"

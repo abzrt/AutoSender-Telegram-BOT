@@ -38,6 +38,40 @@ PSB_PROVI_HEADERS = [
 
 REKAP_PSB_HEADERS = ["NAMA", "CREATE/HSI/MIGRATE", "MODIFY", "ORBIT", "TOTAL"]
 
+ALLOWED_PROVI_REKAP_TECHS: list[dict[str, Any]] = [
+    {"nik": "16983839", "name": "ARIFIN", "uid": "1433434314", "sto": "NNK", "aliases": ("ARIFIN",)},
+    {"nik": "16040678", "name": "MUHAMMAD RIZQI", "uid": "6920987634", "sto": "NNK", "aliases": ("MUHAMMAD RIZQI", "RIZQI", "RISQI")},
+    {"nik": "16013401", "name": "AHMAD SYAHRIZAL RAMADHANI", "uid": "1995363992", "sto": "NNK", "aliases": ("AHMAD SYAHRIZAL RAMADHANI", "SYAHRIZAL", "DHANI", "DANI")},
+    {"nik": "16961127", "name": "ANDI MUHAMMAD RAJAB", "uid": "6122512096", "sto": "SNY", "aliases": ("ANDI MUHAMMAD RAJAB", "RAJAB")},
+    {"nik": "16060723", "name": "ANJELO", "uid": "5488412744", "sto": "NNK", "aliases": ("ANJELO", "ANJELLO")},
+    {"nik": "16031793", "name": "ALIF JUNAIDI", "uid": "8253993618", "sto": "NNK", "aliases": ("ALIF JUNAIDI", "ALIF")},
+    {"nik": "16995717", "name": "MUH. NAZAR ALFATH", "uid": "8773965734", "sto": "NNK", "aliases": ("MUH. NAZAR ALFATH", "MUH NAZAR", "NAZAR")},
+]
+
+
+def match_allowed_provi_tech(
+    *,
+    sender_id: str = "",
+    nik: str = "",
+    name: str = "",
+) -> dict[str, Any] | None:
+    """Cocokkan pengirim/NIK/nama terhadap daftar 7 teknisi Provisioning yang diizinkan."""
+    sid = str(sender_id or "").strip()
+    nk = str(nik or "").strip()
+    nm_up = str(name or "").strip().upper()
+    for t in ALLOWED_PROVI_REKAP_TECHS:
+        if sid and sid == t["uid"]:
+            return t
+    for t in ALLOWED_PROVI_REKAP_TECHS:
+        if nk and nk == t["nik"]:
+            return t
+    if nm_up:
+        for t in ALLOWED_PROVI_REKAP_TECHS:
+            for al in t["aliases"]:
+                if al in nm_up or nm_up in al:
+                    return t
+    return None
+
 MONTH_NAMES_ID = {
     1: "Januari",
     2: "Februari",
@@ -314,6 +348,7 @@ def merge_pt1_and_sonic(
     *,
     nik_lookup: dict[str, str] | None = None,
     uid_lookup: dict[str, dict[str, str]] | None = None,
+    allowed_only: bool = True,
 ) -> list[dict[str, Any]]:
     """Gabungkan multi-pesan WO di TEAM PT 1 NUNUKAN, lalu lengkapi kolom kosong dari SONIC PT.1 NUNUKAN."""
     fill_fields = (
@@ -401,6 +436,19 @@ def merge_pt1_and_sonic(
     for row in sorted(by_order.values(), key=lambda x: float(x.get("_ts") or 0)):
         if not row.get("nik") and nik_lookup:
             row["nik"] = nik_lookup.get(str(row.get("nama_teknisi") or "").upper(), "")
+
+        allowed_t = match_allowed_provi_tech(
+            sender_id=str(row.get("_sender_id") or ""),
+            nik=str(row.get("nik") or ""),
+            name=str(row.get("nama_teknisi") or ""),
+        )
+        if allowed_only and allowed_t is None:
+            continue
+        if allowed_t is not None:
+            row["nik"] = allowed_t["nik"]
+            row["nama_teknisi"] = allowed_t["name"]
+            if not row.get("sto"):
+                row["sto"] = allowed_t["sto"]
 
         vid = str(row.get("_valins_id") or "").strip()
         sn_cur = str(row.get("onu_sn") or "").strip().upper()
