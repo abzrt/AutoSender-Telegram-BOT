@@ -5230,7 +5230,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if data == "prov:rekap_xlsx":
         await query.edit_message_text(
             "<b>📊 Rekap Lengkap Provisioning (PSB PROVI)</b>\n\n"
-            "Mengambil data dari grup <b>PT SATU</b> &amp; <b>SONIC</b> lalu membuat file Excel (<code>.xlsx</code>) "
+            "Mengambil data dari grup <b>TEAM PT 1 NUNUKAN</b> &amp; <b>SONIC PT.1 NUNUKAN</b> lalu membuat file Excel (<code>.xlsx</code>) "
             "sesuai format tab <b>PSB PROVI</b> &amp; <b>REKAP PSB</b>.\n\n"
             "Pilih rentang waktu rekap:",
             parse_mode="HTML",
@@ -5261,7 +5261,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         chat = update.effective_chat
         if chat:
             await query.edit_message_text(
-                "⏳ <b>Mengambil data dari grup PT SATU &amp; SONIC...</b>\n"
+                "⏳ <b>Mengambil data dari grup TEAM PT 1 NUNUKAN &amp; SONIC PT.1 NUNUKAN...</b>\n"
                 "Mohon tunggu sebentar, file Excel sedang dibuat.",
                 parse_mode="HTML",
             )
@@ -7334,7 +7334,7 @@ async def cmd_rekappsb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if arg not in ("today", "yesterday", "7d", "month", "prev_month") and not re.fullmatch(r"\d{4}-\d{2}", arg):
         arg = "today"
     status_msg = await update.message.reply_html(
-        "⏳ <b>Mengambil data dari grup PT SATU &amp; SONIC...</b>\n"
+        "⏳ <b>Mengambil data dari grup TEAM PT 1 NUNUKAN &amp; SONIC PT.1 NUNUKAN...</b>\n"
         "Mohon tunggu sebentar, file Excel sedang dibuat."
     )
     _spawn_provi_rekap_task(context, update.effective_chat.id, status_msg, arg)
