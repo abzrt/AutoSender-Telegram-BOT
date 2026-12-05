@@ -31,7 +31,7 @@ def load_otp_config(state_dir: Path) -> dict[str, Any]:
         "enabled": True,
         "source_mode": "dns_only",  # "dns_only" (@d_n_s_bot) atau "all" (semua bot)
         "send_to_tech_dm": True,
-        "broadcast_all_techs": True,
+        "broadcast_all_techs": False,
         "send_to_admins": True,
         "target_chat_ids": [],
         "recent": [],
@@ -312,23 +312,9 @@ class AutoOtpForwarder:
 
         recipients: list[int] = []
         t_uid = parsed.get("tech_uid") or ""
-        # Jika OTP berasal dari akun utama (bukan sesi pribadi teknisi tsb), kirim ke DM teknisi
-        if not owner_uid:
-            if cfg.get("send_to_tech_dm", True) and t_uid.lstrip("-").isdigit():
-                recipients.append(int(t_uid))
-            elif cfg.get("broadcast_all_techs", True) and not t_uid:
-                for reg_uid in self.get_tech_users().keys():
-                    if str(reg_uid).lstrip("-").isdigit():
-                        ir = int(reg_uid)
-                        if ir not in recipients:
-                            recipients.append(ir)
-        for cid in cfg.get("target_chat_ids") or []:
-            try:
-                ic = int(cid)
-                if ic not in recipients:
-                    recipients.append(ic)
-            except (TypeError, ValueError):
-                pass
+        # Kirim HANYA ke teknisi pemilik NIK/sesi tersebut dan Admin (tidak broadcast ke teknisi/grup lain)
+        if cfg.get("send_to_tech_dm", True) and t_uid.lstrip("-").isdigit():
+            recipients.append(int(t_uid))
         if cfg.get("send_to_admins", True) or not recipients:
             for aid in sorted(self.get_admin_ids()):
                 if aid not in recipients:

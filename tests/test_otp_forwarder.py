@@ -104,11 +104,11 @@ def test_dns_bot_lensa_otp_broadcasts_to_registered_techs(tmp_path) -> None:
     assert "@d_n_s_bot" in html_txt
     assert kb.inline_keyboard[0][0].copy_text.text == "424424"
 
-    # Broadcast ke 2 teknisi terdaftar + 1 admin = 3 tujuan
+    # Tanpa NIK/nama teknisi -> hanya kirim ke Admin (tidak broadcast ke teknisi lain)
     sent = asyncio.run(fwd._handle_parsed(parsed))
-    assert sent == 3
+    assert sent == 1
     sent_chat_ids = {call.kwargs["chat_id"] for call in bot_mock.send_message.call_args_list}
-    assert sent_chat_ids == {1433434314, 5488412744, 999}
+    assert sent_chat_ids == {999}
 
 
 def test_per_technician_session_attributes_owner_and_forwards_to_admin(tmp_path) -> None:
@@ -135,12 +135,13 @@ def test_per_technician_session_attributes_owner_and_forwards_to_admin(tmp_path)
         techs_map=techs,
     )
     assert parsed is not None
-    # Masuk dari sesi milik Anjelo (owner_uid="1433434314")
+    # Masuk dari sesi milik Anjelo (owner_uid="1433434314") -> kirim ke Anjelo (pemilik NIK) + Admin
     sent = asyncio.run(fwd._handle_parsed(parsed, owner_uid="1433434314"))
-    assert sent == 1
+    assert sent == 2
     assert parsed["tech_name"] == "ANJELO MARTIN WEO"
     assert parsed["tech_nik"] == "16060723"
+    sent_ids = {c.kwargs["chat_id"] for c in bot_mock.send_message.call_args_list}
+    assert sent_ids == {1433434314, 217411824}
     call_kwargs = bot_mock.send_message.call_args.kwargs
-    assert call_kwargs["chat_id"] == 217411824
     assert "ANJELO MARTIN WEO" in call_kwargs["text"]
     assert "778899" in call_kwargs["text"]
