@@ -1919,6 +1919,7 @@ def build_tech_menu_keyboard(tech_info: dict[str, str] | None = None) -> InlineK
 
 def format_otp_menu(state_dir: Path, known_groups: dict[str, dict[str, str]]) -> tuple[str, InlineKeyboardMarkup]:
     cfg = load_otp_config(state_dir)
+    techs = load_tech_users(state_dir)
     enabled = bool(cfg.get("enabled", True))
     dm_on = bool(cfg.get("send_to_tech_dm", True))
     adm_on = bool(cfg.get("send_to_admins", True))
@@ -1928,14 +1929,17 @@ def format_otp_menu(state_dir: Path, known_groups: dict[str, dict[str, str]]) ->
     lines = [
         "<b>🔐 Auto OTP Teknisi (Semua Bot Telegram)</b>\n",
         f"• Status Listener: {'🟢 <b>AKTIF</b>' if enabled else '🔴 <b>NONAKTIF</b>'}",
-        f"• Kirim ke DM Teknisi: {'✅ ON' if dm_on else '❌ OFF'}",
+        f"• Kirim ke DM Teknisi (auto-match): {'✅ ON' if dm_on else '❌ OFF'}",
         f"• Kirim ke Admin: {'✅ ON' if adm_on else '❌ OFF'}",
     ]
     if targets:
-        tgt_names = [f"<code>{html.escape(c)}</code> ({html.escape(str((known_groups.get(c) or {}).get('title') or 'Chat'))})" for c in targets]
-        lines.append(f"• Grup Tujuan Tambahan: {', '.join(tgt_names)}")
+        tgt_names = []
+        for c in targets:
+            lbl = (known_groups.get(c) or {}).get("title") or (techs.get(c) or {}).get("name") or "Chat"
+            tgt_names.append(f"<code>{html.escape(c)}</code> ({html.escape(str(lbl))})")
+        lines.append(f"• Tujuan Tambahan ({len(targets)}): {', '.join(tgt_names)}")
     else:
-        lines.append("• Grup Tujuan Tambahan: <i>(belum dipilih)</i>")
+        lines.append("• Tujuan Tambahan: <i>(belum dipilih)</i>")
 
     if recent:
         lines.append("\n<b>📜 5 OTP Terakhir:</b>")
@@ -1956,14 +1960,28 @@ def format_otp_menu(state_dir: Path, known_groups: dict[str, dict[str, str]]) ->
             InlineKeyboardButton(f"👑 Admin: {'ON' if adm_on else 'OFF'}", callback_data="otp:toggleadm"),
         ],
     ]
-    for cid_str, ginfo in sorted(known_groups.items(), key=lambda kv: (kv[1].get("title") or "").lower())[:8]:
-        if str(ginfo.get("type") or "") not in ("group", "supergroup", "channel"):
-            continue
+    # Tampilkan SEMUA grup & channel (tanpa batas 8)
+    group_items = [
+        (cid_str, ginfo)
+        for cid_str, ginfo in sorted(known_groups.items(), key=lambda kv: (kv[1].get("title") or "").lower())
+        if str(ginfo.get("type") or "") in ("group", "supergroup", "channel")
+    ]
+    for cid_str, ginfo in group_items:
         mark = "✅" if cid_str in targets else "⬜"
-        gtitle = str(ginfo.get("title") or cid_str)[:26]
+        gtitle = str(ginfo.get("title") or cid_str)[:28]
         buttons.append([InlineKeyboardButton(f"{mark} Grup: {gtitle}", callback_data=f"otp:grp:{cid_str}")])
+
+    # Tampilkan SEMUA teknisi terdaftar (2 tombol per baris agar rapi)
+    tech_btns: list[InlineKeyboardButton] = []
+    for uid_str, tinfo in sorted(techs.items(), key=lambda kv: (kv[1].get("name") or "").lower()):
+        mark = "✅" if uid_str in targets else "⬜"
+        tname = str(tinfo.get("name") or uid_str)[:18]
+        tech_btns.append(InlineKeyboardButton(f"{mark} 👷 {tname}", callback_data=f"otp:grp:{uid_str}"))
+    for i in range(0, len(tech_btns), 2):
+        buttons.append(tech_btns[i : i + 2])
+
     if targets:
-        buttons.append([InlineKeyboardButton("🗑️ Hapus Semua Grup Tujuan", callback_data="otp:cleargroups")])
+        buttons.append([InlineKeyboardButton("🗑️ Hapus Semua Tujuan Tambahan", callback_data="otp:cleargroups")])
     buttons.append(
         [
             InlineKeyboardButton("⬅️ Kembali ke Setting", callback_data="menu:setting"),
