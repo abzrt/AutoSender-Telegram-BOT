@@ -4230,6 +4230,11 @@ async def wiz_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.pop("wiz", None)
     context.user_data.pop("edit_job_id", None)
     context.user_data.pop("tech_reg", None)
+    context.user_data.pop("otp_code_buf", None)
+    if update.effective_user:
+        mgr: TechOtpLoginManager | None = context.bot_data.get("otp_login_mgr")
+        if mgr is not None:
+            await mgr.cancel(str(update.effective_user.id))
     config: BotConfig | None = context.bot_data.get("config")
     if config and not is_admin(update, config, context.bot_data):
         tech_info = get_tech_user(update, config)
@@ -9197,13 +9202,6 @@ async def tech_reg_div(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     )
     for aid in sorted(admin_ids):
         try:
-            await context.bot.set_my_commands(
-                get_tech_commands(techs[uid_app].get("division") or ""),
-                scope=BotCommandScopeChat(chat_id=int(uid_app)),
-            )
-        except Exception:
-            pass
-        try:
             await context.bot.send_message(chat_id=aid, text=notify_html, parse_mode="HTML", reply_markup=notify_kb)
         except Exception as exc:
             logger.warning("Gagal kirim notif verifikasi ke admin %s: %s", aid, exc)
@@ -9396,38 +9394,17 @@ async def tech_otp_keypad_press(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def tech_otp_receive_code(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if not update.message or not update.message.text or not update.effective_user:
+    if not update.message or not update.effective_user:
         return OTP_LINK_CODE
-    config: BotConfig = context.bot_data["config"]
-    mgr: TechOtpLoginManager | None = context.bot_data.get("otp_login_mgr")
-    if mgr is None:
-        await update.message.reply_html("Sesi login kedaluwarsa. Klik 'Hubungkan Auto-OTP' lagi.")
-        return ConversationHandler.END
-    try:
-        res = await mgr.submit_code(str(update.effective_user.id), update.message.text.strip())
-    except Exception as exc:
-        await update.message.reply_html(
-            f"❌ <b>Kode tidak valid / gagal:</b> <code>{html.escape(str(exc))}</code>\n"
-            "Ketik ulang kode 5 digit dipisah spasi (misal: <code>1 2 3 4 5</code>):",
-            reply_markup=build_cancel_keyboard(),
-        )
-        return OTP_LINK_CODE
-
-    if res == "NEED_2FA":
-        await update.message.reply_html(
-            "🔐 Akun Anda menggunakan <b>Verifikasi 2 Langkah (2FA)</b>.\n"
-            "Ketik <b>Password 2FA</b> Telegram Anda:",
-            reply_markup=build_cancel_keyboard(),
-        )
-        return OTP_LINK_2FA
-
-    tech_info = get_tech_user(update, config) or {}
-    await update.message.reply_html(
-        "✅ <b>Auto-OTP Berhasil Dihubungkan!</b>\n"
-        "OTP dari <b>@d_n_s_bot</b> sekarang akan otomatis diteruskan lengkap dengan Nama &amp; NIK Anda.",
-        reply_markup=build_tech_menu_keyboard(tech_info, otp_linked=True),
+    if context.user_data is not None:
+        context.user_data["otp_code_buf"] = ""
+    txt, kb = _render_otp_keypad(
+        "",
+        note="⚠️ <b>Jangan ketik kode di chat</b> karena Telegram akan menghanguskannya.\n"
+        "Klik <b>🔄 Kirim Ulang Kode</b> lalu masukkan kode baru lewat <b>tombol angka di atas</b>.",
     )
-    return ConversationHandler.END
+    await update.message.reply_html(txt, reply_markup=kb)
+    return OTP_LINK_CODE
 
 
 async def tech_otp_receive_2fa(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
