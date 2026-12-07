@@ -6914,6 +6914,7 @@ def record_checklist_order(
     area: str = "",
     date_key: str | None = None,
     ticket_status: str = "",
+    category: str = "",
 ) -> None:
     """Tambahkan order ke checklist harian tanpa menimpa status ceklist yang sudah ada."""
     div = _normalize_checklist_division(division)
@@ -6922,6 +6923,7 @@ def record_checklist_order(
     tname = (tech or "").strip()
     aname = (area or "").strip()
     tstatus = (ticket_status or "").strip().lower()
+    cat = (category or "").strip()
     if not oid and not cust:
         return
     dkey = date_key or datetime.now(tz).strftime("%Y-%m-%d")
@@ -6942,6 +6944,8 @@ def record_checklist_order(
             existing["tech"] = tname
         if aname and not existing.get("area"):
             existing["area"] = aname
+        if cat:
+            existing["category"] = cat
         if tstatus == "closed" or (tstatus and not existing.get("ticket_status")):
             existing["ticket_status"] = tstatus
     else:
@@ -6956,6 +6960,8 @@ def record_checklist_order(
         }
         if tstatus:
             entry["ticket_status"] = tstatus
+        if cat:
+            entry["category"] = cat
         items.append(entry)
     _save_checklist_store(state_dir, store)
 
@@ -6995,11 +7001,16 @@ def sync_checklist_orders(
             closed_incs: set[str] = set()
             detail_txt = str(cache.get("detail_text") or "")
             current_area = ""
+            current_cat = ""
             for raw_line in detail_txt.splitlines():
                 stripped = raw_line.strip()
                 area_m = re.match(r"^═══\s+(.+?)\s+\(\d+\)\s+═══$", stripped)
                 if area_m:
                     current_area = area_m.group(1).strip()
+                    current_cat = ""
+                    continue
+                if stripped.startswith("• "):
+                    current_cat = stripped[2:].strip()
                     continue
                 inc_m = re.search(r"\b(INC\d{5,})\b", stripped.upper())
                 if inc_m:
@@ -7016,6 +7027,7 @@ def sync_checklist_orders(
                         area=current_area,
                         date_key=dkey,
                         ticket_status="closed",
+                        category=current_cat,
                     )
             for ot in cache.get("open_tickets") or []:
                 if not isinstance(ot, dict):
@@ -7032,6 +7044,7 @@ def sync_checklist_orders(
                     area=str(ot.get("area") or "").strip(),
                     date_key=dkey,
                     ticket_status="open",
+                    category=str(ot.get("category") or "").strip(),
                 )
     store = _load_checklist_store(state_dir)
     raw_items = list(store.get(dkey, {}).get(div, []))
@@ -7165,7 +7178,13 @@ def render_checklist_list_view(
         sf_suffix = f":{sf}" if div == "assurance" else ""
         for grp_name, grp_items in grouped.items():
             lines.append(f"<b>═══ {html.escape(grp_name)} ({len(grp_items)}) ═══</b>")
+            last_cat = None
             for idx, it in grp_items:
+                if div == "assurance":
+                    cat_lbl = str(it.get("category") or "LAINNYA").strip()
+                    if cat_lbl != last_cat:
+                        lines.append(f"• <b>{html.escape(cat_lbl)}</b>")
+                        last_cat = cat_lbl
                 oid = str(it.get("order_id") or "-")
                 cust = str(it.get("customer") or "").strip()
                 extra = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
@@ -7323,7 +7342,12 @@ def format_checklist_recap_text(state_dir: Path, tz: Any, division: str) -> str:
                 sec_grouped.setdefault(grp, []).append((idx, it))
             for grp_name, grp_items in sec_grouped.items():
                 lines.append(f"═══ {grp_name} ({len(grp_items)}) ═══")
+                last_cat = None
                 for idx, it in grp_items:
+                    cat_lbl = str(it.get("category") or "LAINNYA").strip()
+                    if cat_lbl != last_cat:
+                        lines.append(f"• {cat_lbl}")
+                        last_cat = cat_lbl
                     oid = str(it.get("order_id") or "-")
                     cust = str(it.get("customer") or "").strip()
                     info = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
@@ -7611,7 +7635,7 @@ def parse_assurance_closed_message(text: str) -> dict[str, Any]:
 
 
 def parse_assurance_open_tickets(text: str) -> list[dict[str, str]]:
-    """Ambil semua tiket INC yang masuk / masih OPEN dari pesan grup Assurance (di luar bagian CLOSED HARI INI)."""
+    """Ambil semua tiket INC yang masuk / masih OPEN beserta jenis/kategorinya dari pesan grup Assurance."""
     all_lines = (text or "").splitlines()
     upper_full = (text or "").upper()
     closed_header_idx: int | None = None
@@ -7629,9 +7653,27 @@ def parse_assurance_open_tickets(text: str) -> list[dict[str, str]]:
 
     results: list[dict[str, str]] = []
     seen: set[str] = set()
+    top_cat = ""
+    sub_cat = ""
+    in_kendala = False
     for raw_line in scan_lines:
         stripped = raw_line.strip()
         if not stripped:
+            continue
+        up = stripped.upper()
+        if "TIKET KENDALA" in up:
+            in_kendala = True
+            top_cat = ""
+            sub_cat = ""
+            continue
+        if stripped.startswith(("•", "▪", "- ")) and not re.match(r"^\d+\.", stripped):
+            lbl = stripped.lstrip("•▪- ").strip()
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if indent >= 2 and top_cat:
+                sub_cat = lbl
+            else:
+                top_cat = lbl
+                sub_cat = ""
             continue
         inc_m = re.search(r"\b(INC\d{5,})\b", stripped, re.IGNORECASE)
         if not inc_m:
@@ -7646,7 +7688,9 @@ def parse_assurance_open_tickets(text: str) -> list[dict[str, str]]:
             inet_m = re.search(r"\b(1\d{10,12})\b", stripped)
             if inet_m:
                 inet = inet_m.group(1)
-        results.append({"inc": inc, "inet": inet})
+        base_cat = f"{top_cat} — {sub_cat}" if (top_cat and sub_cat) else (top_cat or "LAINNYA")
+        cat_key = f"⚠️ TIKET KENDALA — {base_cat}" if in_kendala else base_cat
+        results.append({"inc": inc, "inet": inet, "category": cat_key})
     return results
 
 
@@ -7818,6 +7862,7 @@ async def fetch_assurance_closing_report(
             area_found.append(area_lbl)
             msgs = await client.get_messages(dlg.entity, limit=120)
             latest_by_unit: dict[str, tuple[str, str]] = {}
+            latest_open_by_unit: dict[str, str] = {}
             for msg in msgs:
                 msg_dt = getattr(msg, "date", None)
                 txt = getattr(msg, "message", "") or ""
@@ -7828,21 +7873,34 @@ async def fetch_assurance_closing_report(
                 local_dt = msg_dt.astimezone(tz)
                 if local_dt.strftime("%Y-%m-%d") != dkey:
                     continue
-                for ot in parse_assurance_open_tickets(txt):
-                    oinc = ot["inc"]
-                    if oinc not in open_by_inc:
-                        open_by_inc[oinc] = {"inc": oinc, "inet": ot.get("inet", ""), "area": area_lbl}
-                    elif ot.get("inet") and not open_by_inc[oinc].get("inet"):
-                        open_by_inc[oinc]["inet"] = ot["inet"]
                 upper_txt = txt.upper()
+                first_line = txt.splitlines()[0].strip().upper()
+                unit_m = re.search(r"\b(A\d[A-Z]{2,5}\d{0,2})\b", first_line)
+                unit_key = unit_m.group(1) if unit_m else re.sub(r"\d{1,2}[:/.]\d{2}.*", "", first_line).strip()
+                if "LIST WO" in upper_txt and unit_key not in latest_open_by_unit:
+                    if parse_assurance_open_tickets(txt):
+                        latest_open_by_unit[unit_key] = txt
                 if "TOTAL CLOSED HARI INI" not in upper_txt and not ("LIST WO" in upper_txt and "CLOSED" in upper_txt):
                     continue
-                first_line = txt.splitlines()[0].strip().upper()
-                unit_m = re.search(r"\b(A\d[A-Z]{2,5}\d?)\b", first_line)
-                unit_key = unit_m.group(1) if unit_m else re.sub(r"\d{1,2}[:/.]\d{2}.*", "", first_line).strip()
                 # Pesan diiterasi dari terbaru ke terlama -> ambil 1 snapshot TERBARU saja per unit!
                 if unit_key not in latest_by_unit:
                     latest_by_unit[unit_key] = (local_dt.strftime("%H:%M"), txt)
+
+            for raw_open_txt in latest_open_by_unit.values():
+                for ot in parse_assurance_open_tickets(raw_open_txt):
+                    oinc = ot["inc"]
+                    if oinc not in open_by_inc:
+                        open_by_inc[oinc] = {
+                            "inc": oinc,
+                            "inet": ot.get("inet", ""),
+                            "area": area_lbl,
+                            "category": ot.get("category", ""),
+                        }
+                    else:
+                        if ot.get("inet") and not open_by_inc[oinc].get("inet"):
+                            open_by_inc[oinc]["inet"] = ot["inet"]
+                        if ot.get("category") and not open_by_inc[oinc].get("category"):
+                            open_by_inc[oinc]["category"] = ot["category"]
 
             logger.info("[ASSUR] %s -> units=%s", area_lbl, {k: v[0] for k, v in latest_by_unit.items()})
             area_seen_inc: set[str] = set()

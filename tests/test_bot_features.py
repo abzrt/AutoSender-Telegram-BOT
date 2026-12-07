@@ -1014,17 +1014,28 @@ def test_assurance_checklist_lists_open_and_separates_closed(tmp_path) -> None:
     dkey = datetime.now(wita).strftime("%Y-%m-%d")
 
     combined = (
-        "LIST WO 🎯 A6NNK2 (OPEN)\n"
+        "LIST WO 🎯 A6NNK04\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n\n"
         "• OHI [Non SLA]\n"
-        "  1. INC99990001 | 162500000001 | 07/12 08:10 | -\n"
-        "  2. INC99990002 | 162500000002 | 07/12 08:25 | -\n\n"
-        "LIST WO 🎯 A6NNK2 (CLOSED HARI INI)\n"
-        "• OHI [Non SLA]\n"
-        "  1. INC55411910 | 162505301549 | 07/12 07:00 | 07/12 08:30\n"
-        "TOTAL CLOSED HARI INI : 1"
+        "   1. INC99990001 | 162500000001 | 07/12 08:10\n"
+        "      ODP-NNK-FAF/022\n\n"
+        "• PL-TSEL / INDIHOME\n"
+        "   • Gold [12 Jam]\n"
+        "      1. INC99990002 | 162500000002 | 07/12 07:30 | 07/12 19:30 |\n"
+        "         ODP-NNK-FAJ/056\n\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "⚠️ TIKET KENDALA (1 Tiket)\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "• K. PELANGGAN\n"
+        "   1. INC55412104 | 162505200040 | 28/11 02:42\n"
+        "      -\n"
+        "      ↳ ⚠️ 🏠 Rumah Kosong 📸 (Oleh: M'an 04/12 11:13)\n"
     )
     open_list = parse_assurance_open_tickets(combined)
-    assert [x["inc"] for x in open_list] == ["INC99990001", "INC99990002"]
+    assert [x["inc"] for x in open_list] == ["INC99990001", "INC99990002", "INC55412104"]
+    assert open_list[0]["category"] == "OHI [Non SLA]"
+    assert open_list[1]["category"] == "PL-TSEL / INDIHOME — Gold [12 Jam]"
+    assert open_list[2]["category"] == "⚠️ TIKET KENDALA — K. PELANGGAN"
     assert parse_assurance_open_tickets(
         "LIST WO 🎯 A6NNK2 (CLOSED HARI INI)\n  1. INC55411910 | 162505301549\nTOTAL CLOSED HARI INI : 1"
     ) == []
@@ -1042,24 +1053,28 @@ def test_assurance_checklist_lists_open_and_separates_closed(tmp_path) -> None:
             "total_closed": 1,
             "areas_found": ["NNK02 & NNK04 AREA 2"],
             "open_tickets": [
-                {"inc": "INC99990001", "inet": "162500000001", "area": "NNK02 & NNK04 AREA 2"},
-                {"inc": "INC99990002", "inet": "162500000002", "area": "NNK01 & NNK05 AREA 1"},
+                {"inc": "INC99990001", "inet": "162500000001", "area": "NNK02 & NNK04 AREA 2", "category": "OHI [Non SLA]"},
+                {"inc": "INC99990002", "inet": "162500000002", "area": "NNK02 & NNK04 AREA 2", "category": "PL-TSEL / INDIHOME — Gold [12 Jam]"},
+                {"inc": "INC55412104", "inet": "162505200040", "area": "NNK02 & NNK04 AREA 2", "category": "⚠️ TIKET KENDALA — K. PELANGGAN"},
             ],
             "fingerprint": "fp",
         },
     )
 
-    # Tampilan Semua memisahkan Tiket Masuk (Open) dan Sudah Close
+    # Tampilan Semua memisahkan Tiket Masuk (Open) dan Sudah Close serta mengelompokkan jenis tiket
     txt_all, kb_all = render_checklist_list_view(tmp_path, wita, "assurance", page=0, status_filter="all")
-    assert "Masuk: <b>2</b>" in txt_all
+    assert "Masuk: <b>3</b>" in txt_all
     assert "Close: <b>1</b>" in txt_all
     assert "📥 TIKET MASUK (OPEN)" in txt_all
     assert "✅ SUDAH CLOSE" in txt_all
+    assert "• <b>OHI [Non SLA]</b>" in txt_all
+    assert "• <b>PL-TSEL / INDIHOME — Gold [12 Jam]</b>" in txt_all
+    assert "• <b>⚠️ TIKET KENDALA — K. PELANGGAN</b>" in txt_all
     assert txt_all.index("INC99990001") < txt_all.index("INC55411910")
 
     # Tab Masuk hanya menampilkan tiket open
     txt_open, _ = render_checklist_list_view(tmp_path, wita, "assurance", page=0, status_filter="open")
-    assert "INC99990001" in txt_open and "INC99990002" in txt_open
+    assert "INC99990001" in txt_open and "INC99990002" in txt_open and "INC55412104" in txt_open
     assert "INC55411910" not in txt_open
 
     # Tab Close hanya menampilkan tiket closed, dan toggle memakai _store_idx yang benar
@@ -1072,10 +1087,12 @@ def test_assurance_checklist_lists_open_and_separates_closed(tmp_path) -> None:
     toggled = toggle_checklist_option(tmp_path, wita, "assurance", real_idx, "done_progress")
     assert toggled is not None and toggled["order_id"] == "INC55411910" and toggled["done_progress"] is True
 
-    # Rekap juga memisahkan Tiket Masuk / Open dan Tiket Sudah Close
+    # Rekap juga memisahkan Tiket Masuk / Open dan Tiket Sudah Close beserta jenis tiketnya
     recap = format_checklist_recap_text(tmp_path, wita, "assurance")
-    assert "📥 TIKET MASUK / OPEN (2)" in recap
+    assert "📥 TIKET MASUK / OPEN (3)" in recap
     assert "✅ TIKET SUDAH CLOSE (1)" in recap
+    assert "• PL-TSEL / INDIHOME — Gold [12 Jam]" in recap
+    assert "• ⚠️ TIKET KENDALA — K. PELANGGAN" in recap
     assert recap.index("INC99990001") < recap.index("INC55411910")
 
 
