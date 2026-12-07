@@ -5317,11 +5317,36 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             _spawn_provi_rekap_task(context, chat.id, query.message, range_mode)
         return
 
-    if data.startswith("chk:list:"):
+    if data.startswith("chk:list:") or data.startswith("chk:refresh:"):
         parts = data.split(":")
+        is_refresh = data.startswith("chk:refresh:")
         division = parts[2] if len(parts) > 2 else "provisioning"
         page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
+        status_filter = parts[4] if len(parts) > 4 else "all"
+        if _normalize_checklist_division(division) == "assurance":
+            today_key = datetime.now(config.tzinfo).strftime("%Y-%m-%d")
+            need_sync = is_refresh or _load_assurance_closing_cache(config.schedules_file.parent, today_key) is None
+            if need_sync:
+                try:
+                    await query.edit_message_text(
+                        "⏳ <b>Menyinkronkan tiket masuk &amp; closing dari 3 grup Assurance...</b>",
+                        parse_mode="HTML",
+                    )
+                except TelegramError:
+                    pass
+                await fetch_assurance_closing_report(
+                    config.tzinfo,
+                    detail=False,
+                    state_dir=config.schedules_file.parent,
+                    force_refresh=True,
+                )
+        text, markup = render_checklist_list_view(
+            config.schedules_file.parent,
+            config.tzinfo,
+            division,
+            page=page,
+            status_filter=status_filter,
+        )
         try:
             await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
         except BadRequest as exc:
@@ -5347,8 +5372,15 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
         idx = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
         field = parts[5] if len(parts) > 5 else "done_progress"
+        status_filter = parts[6] if len(parts) > 6 else "all"
         toggle_checklist_option(config.schedules_file.parent, config.tzinfo, division, idx, field)
-        text, markup = render_checklist_list_view(config.schedules_file.parent, config.tzinfo, division, page=page)
+        text, markup = render_checklist_list_view(
+            config.schedules_file.parent,
+            config.tzinfo,
+            division,
+            page=page,
+            status_filter=status_filter,
+        )
         try:
             await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
         except BadRequest as exc:
@@ -6881,6 +6913,7 @@ def record_checklist_order(
     tech: str = "",
     area: str = "",
     date_key: str | None = None,
+    ticket_status: str = "",
 ) -> None:
     """Tambahkan order ke checklist harian tanpa menimpa status ceklist yang sudah ada."""
     div = _normalize_checklist_division(division)
@@ -6888,6 +6921,7 @@ def record_checklist_order(
     cust = (customer or "").strip()
     tname = (tech or "").strip()
     aname = (area or "").strip()
+    tstatus = (ticket_status or "").strip().lower()
     if not oid and not cust:
         return
     dkey = date_key or datetime.now(tz).strftime("%Y-%m-%d")
@@ -6908,18 +6942,21 @@ def record_checklist_order(
             existing["tech"] = tname
         if aname and not existing.get("area"):
             existing["area"] = aname
+        if tstatus == "closed" or (tstatus and not existing.get("ticket_status")):
+            existing["ticket_status"] = tstatus
     else:
-        items.append(
-            {
-                "order_id": oid or cust,
-                "customer": cust,
-                "tech": tname,
-                "area": aname,
-                "done_progress": False,
-                "tech_closed": False,
-                "scc": False,
-            }
-        )
+        entry: dict[str, Any] = {
+            "order_id": oid or cust,
+            "customer": cust,
+            "tech": tname,
+            "area": aname,
+            "done_progress": False,
+            "tech_closed": False,
+            "scc": False,
+        }
+        if tstatus:
+            entry["ticket_status"] = tstatus
+        items.append(entry)
     _save_checklist_store(state_dir, store)
 
 
@@ -6955,6 +6992,7 @@ def sync_checklist_orders(
     elif div == "assurance":
         cache = _load_assurance_closing_cache(state_dir, dkey)
         if cache:
+            closed_incs: set[str] = set()
             detail_txt = str(cache.get("detail_text") or "")
             current_area = ""
             for raw_line in detail_txt.splitlines():
@@ -6966,6 +7004,7 @@ def sync_checklist_orders(
                 inc_m = re.search(r"\b(INC\d{5,})\b", stripped.upper())
                 if inc_m:
                     inc_id = inc_m.group(1).upper()
+                    closed_incs.add(inc_id)
                     parts = [p.strip() for p in stripped.split("|")]
                     inet = parts[1] if len(parts) > 1 else ""
                     record_checklist_order(
@@ -6976,11 +7015,28 @@ def sync_checklist_orders(
                         customer=inet,
                         area=current_area,
                         date_key=dkey,
+                        ticket_status="closed",
                     )
+            for ot in cache.get("open_tickets") or []:
+                if not isinstance(ot, dict):
+                    continue
+                inc_id = str(ot.get("inc") or "").strip().upper()
+                if not inc_id or inc_id in closed_incs:
+                    continue
+                record_checklist_order(
+                    state_dir,
+                    tz,
+                    div,
+                    inc_id,
+                    customer=str(ot.get("inet") or "").strip(),
+                    area=str(ot.get("area") or "").strip(),
+                    date_key=dkey,
+                    ticket_status="open",
+                )
     store = _load_checklist_store(state_dir)
     raw_items = list(store.get(dkey, {}).get(div, []))
     if active_stos >= set(AVAILABLE_STOS):
-        return raw_items
+        return [{**it, "_store_idx": raw_idx} for raw_idx, it in enumerate(raw_items)]
     filtered_items: list[dict[str, Any]] = []
     for raw_idx, it in enumerate(raw_items):
         oid_up = str(it.get("order_id") or "").strip().upper()
@@ -7030,29 +7086,75 @@ def render_checklist_list_view(
     division: str,
     *,
     page: int = 0,
+    status_filter: str = "all",
 ) -> tuple[str, InlineKeyboardMarkup]:
     div = _normalize_checklist_division(division)
     now_dt = datetime.now(tz)
-    items = sync_checklist_orders(state_dir, tz, div, date_key=now_dt.strftime("%Y-%m-%d"))
+    all_items = sync_checklist_orders(state_dir, tz, div, date_key=now_dt.strftime("%Y-%m-%d"))
+    sf = status_filter if (div == "assurance" and status_filter in ("all", "open", "closed")) else "all"
+    if div == "assurance":
+        open_items = [it for it in all_items if str(it.get("ticket_status") or "").lower() != "closed"]
+        closed_items = [it for it in all_items if str(it.get("ticket_status") or "").lower() == "closed"]
+        if sf == "open":
+            items = open_items
+        elif sf == "closed":
+            items = closed_items
+        else:
+            items = open_items + closed_items
+    else:
+        open_items = []
+        closed_items = []
+        items = all_items
+
     per_page = 5
     total = len(items)
     max_page = max(0, (total - 1) // per_page) if total else 0
     page = max(0, min(page, max_page))
     chunk = list(enumerate(items))[page * per_page : (page + 1) * per_page]
 
+    header_sub = (
+        f"📅 {now_dt.strftime('%d/%m/%Y')} • Total: <b>{len(all_items)}</b> tiket "
+        f"(📥 Masuk: <b>{len(open_items)}</b> | ✅ Close: <b>{len(closed_items)}</b>)"
+        if div == "assurance"
+        else f"📅 {now_dt.strftime('%d/%m/%Y')} • Total: <b>{total}</b> order"
+    )
     lines = [
         f"✅ <b>Checklist Hasil Pekerjaan — {div.upper()}</b>",
-        f"📅 {now_dt.strftime('%d/%m/%Y')} • Total: <b>{total}</b> order",
+        header_sub,
         "",
     ]
     buttons: list[list[InlineKeyboardButton]] = []
+    if div == "assurance":
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"{'• ' if sf == 'all' else ''}📋 Semua ({len(all_items)})",
+                    callback_data="chk:list:assurance:0:all",
+                ),
+                InlineKeyboardButton(
+                    f"{'• ' if sf == 'open' else ''}📥 Masuk ({len(open_items)})",
+                    callback_data="chk:list:assurance:0:open",
+                ),
+                InlineKeyboardButton(
+                    f"{'• ' if sf == 'closed' else ''}✅ Close ({len(closed_items)})",
+                    callback_data="chk:list:assurance:0:closed",
+                ),
+            ]
+        )
+
     if not items:
-        lines.append("<i>Belum ada order masuk hari ini. Klik ➕ Tambah Order untuk menambahkan manual.</i>")
+        if div == "assurance" and all_items:
+            empty_label = "tiket masuk (open)" if sf == "open" else "tiket sudah close"
+            lines.append(f"<i>Tidak ada {empty_label} hari ini.</i>")
+        else:
+            lines.append("<i>Belum ada order masuk hari ini. Klik ➕ Tambah Order untuk menambahkan manual.</i>")
     else:
         grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
         for idx, it in chunk:
             if div == "assurance":
-                grp = str(it.get("area") or "AREA LAINNYA").strip()
+                st_lbl = "✅ SUDAH CLOSE" if str(it.get("ticket_status") or "").lower() == "closed" else "📥 TIKET MASUK (OPEN)"
+                area_lbl = str(it.get("area") or "AREA LAINNYA").strip()
+                grp = f"{st_lbl} — {area_lbl}"
             elif div == "provisioning":
                 grp = str(it.get("tech") or "TEKNISI LAINNYA").strip()
             else:
@@ -7060,6 +7162,7 @@ def render_checklist_list_view(
             grouped.setdefault(grp, []).append((idx, it))
 
         opts = get_checklist_options(div)
+        sf_suffix = f":{sf}" if div == "assurance" else ""
         for grp_name, grp_items in grouped.items():
             lines.append(f"<b>═══ {html.escape(grp_name)} ({len(grp_items)}) ═══</b>")
             for idx, it in grp_items:
@@ -7079,7 +7182,7 @@ def render_checklist_list_view(
                     [
                         InlineKeyboardButton(
                             f"{idx + 1}. {oid[:22]} {'✅' if all_done else ('⚡' if dp_ok else '🚀')}",
-                            callback_data=f"chk:ltog:{div}:{page}:{real_idx}:all",
+                            callback_data=f"chk:ltog:{div}:{page}:{real_idx}:all{sf_suffix}",
                         )
                     ]
                 )
@@ -7087,7 +7190,7 @@ def render_checklist_list_view(
                     [
                         InlineKeyboardButton(
                             f"{'✅' if it.get(k) else ('⬜' if k == 'done_progress' else off_icon)} {lbl}",
-                            callback_data=f"chk:ltog:{div}:{page}:{real_idx}:{k}",
+                            callback_data=f"chk:ltog:{div}:{page}:{real_idx}:{k}{sf_suffix}",
                         )
                         for k, lbl in opts
                     ]
@@ -7095,10 +7198,11 @@ def render_checklist_list_view(
         lines.append("\n<i>Klik langsung tombol ceklist di bawah (tanpa buka menu baru):</i>")
 
     nav_row: list[InlineKeyboardButton] = []
+    nav_suffix = f":{sf}" if div == "assurance" else ""
     if page > 0:
-        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"chk:list:{div}:{page - 1}"))
+        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"chk:list:{div}:{page - 1}{nav_suffix}"))
     if page < max_page:
-        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"chk:list:{div}:{page + 1}"))
+        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"chk:list:{div}:{page + 1}{nav_suffix}"))
     if nav_row:
         buttons.append(nav_row)
 
@@ -7108,9 +7212,10 @@ def render_checklist_list_view(
             InlineKeyboardButton("📤 Kirim Rekap", callback_data=f"chk:recap:{div}"),
         ]
     )
+    refresh_cb = f"chk:refresh:{div}:{page}:{sf}" if div == "assurance" else f"chk:list:{div}:{page}"
     buttons.append(
         [
-            InlineKeyboardButton("🔄 Refresh", callback_data=f"chk:list:{div}:{page}"),
+            InlineKeyboardButton("🔄 Refresh", callback_data=refresh_cb),
             InlineKeyboardButton("⬅️ Kembali", callback_data=f"menu:{div}"),
             InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
         ]
@@ -7200,6 +7305,34 @@ def format_checklist_recap_text(state_dir: Path, tz: Any, division: str) -> str:
     ]
     if not items:
         lines.append("(Belum ada order)")
+    elif div == "assurance":
+        open_items = [it for it in items if str(it.get("ticket_status") or "").lower() != "closed"]
+        closed_items = [it for it in items if str(it.get("ticket_status") or "").lower() == "closed"]
+        for sec_title, sec_items in (
+            (f"📥 TIKET MASUK / OPEN ({len(open_items)})", open_items),
+            (f"✅ TIKET SUDAH CLOSE ({len(closed_items)})", closed_items),
+        ):
+            lines.append(f"━━ {sec_title} ━━")
+            if not sec_items:
+                lines.append("  (Tidak ada tiket)")
+                lines.append("")
+                continue
+            sec_grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+            for idx, it in enumerate(sec_items, start=1):
+                grp = str(it.get("area") or "AREA LAINNYA").strip()
+                sec_grouped.setdefault(grp, []).append((idx, it))
+            for grp_name, grp_items in sec_grouped.items():
+                lines.append(f"═══ {grp_name} ({len(grp_items)}) ═══")
+                for idx, it in grp_items:
+                    oid = str(it.get("order_id") or "-")
+                    cust = str(it.get("customer") or "").strip()
+                    info = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
+                    dp_ok = bool(it.get("done_progress"))
+                    off_icon = "❌" if dp_ok else "⬜"
+                    flags = " ".join(f"[{'✅' if it.get(k) else off_icon} {lbl}]" for k, lbl in opts)
+                    lines.append(f"  {idx}. {oid}{info}\n     {flags}")
+                lines.append("")
+        return "\n".join(lines).rstrip()
     grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     for idx, it in enumerate(items, start=1):
         if div == "assurance":
@@ -7477,6 +7610,46 @@ def parse_assurance_closed_message(text: str) -> dict[str, Any]:
     }
 
 
+def parse_assurance_open_tickets(text: str) -> list[dict[str, str]]:
+    """Ambil semua tiket INC yang masuk / masih OPEN dari pesan grup Assurance (di luar bagian CLOSED HARI INI)."""
+    all_lines = (text or "").splitlines()
+    upper_full = (text or "").upper()
+    closed_header_idx: int | None = None
+    for idx, ln in enumerate(all_lines):
+        up = ln.strip().upper()
+        if "CLOSED HARI INI" in up and "TOTAL" not in up:
+            closed_header_idx = idx
+            break
+    if closed_header_idx is not None:
+        scan_lines = all_lines[:closed_header_idx]
+    elif "TOTAL CLOSED HARI INI" in upper_full:
+        return []
+    else:
+        scan_lines = all_lines
+
+    results: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in scan_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        inc_m = re.search(r"\b(INC\d{5,})\b", stripped, re.IGNORECASE)
+        if not inc_m:
+            continue
+        inc = inc_m.group(1).upper()
+        if inc in seen:
+            continue
+        seen.add(inc)
+        parts = [p.strip() for p in stripped.split("|")]
+        inet = parts[1] if len(parts) > 1 else ""
+        if not inet:
+            inet_m = re.search(r"\b(1\d{10,12})\b", stripped)
+            if inet_m:
+                inet = inet_m.group(1)
+        results.append({"inc": inc, "inet": inet})
+    return results
+
+
 def _match_assurance_area(title: str) -> str:
     upper = (title or "").upper()
     for area_label, keys in ASSURANCE_AREA_GROUPS:
@@ -7510,6 +7683,7 @@ def _save_assurance_closing_cache(state_dir: Path | None, dkey: str, rep: dict[s
         "detail_text": rep.get("detail_text", ""),
         "total_closed": int(rep.get("total_closed", 0)),
         "areas_found": list(rep.get("areas_found", [])),
+        "open_tickets": list(rep.get("open_tickets", [])),
         "fingerprint": rep.get("fingerprint", ""),
     }
     try:
@@ -7603,6 +7777,7 @@ async def fetch_assurance_closing_report(
                 "detail_text": cached["detail_text"],
                 "total_closed": cached["total_closed"],
                 "areas_found": cached["areas_found"],
+                "open_tickets": list(cached.get("open_tickets") or []),
                 "fingerprint": cached.get("fingerprint", ""),
             }
             return _overlay_checklist_on_closing_report(state_dir, dkey, rep_cached)
@@ -7621,6 +7796,7 @@ async def fetch_assurance_closing_report(
     area_data: dict[str, dict[str, list[dict[str, str]]]] = {lbl: {} for lbl, _ in ASSURANCE_AREA_GROUPS}
     area_found: list[str] = []
     seen_global_inc: set[str] = set()
+    open_by_inc: dict[str, dict[str, str]] = {}
 
     client = TelegramClient(StringSession(session_str), int(api_id_raw), api_hash)
     try:
@@ -7652,6 +7828,12 @@ async def fetch_assurance_closing_report(
                 local_dt = msg_dt.astimezone(tz)
                 if local_dt.strftime("%Y-%m-%d") != dkey:
                     continue
+                for ot in parse_assurance_open_tickets(txt):
+                    oinc = ot["inc"]
+                    if oinc not in open_by_inc:
+                        open_by_inc[oinc] = {"inc": oinc, "inet": ot.get("inet", ""), "area": area_lbl}
+                    elif ot.get("inet") and not open_by_inc[oinc].get("inet"):
+                        open_by_inc[oinc]["inet"] = ot["inet"]
                 upper_txt = txt.upper()
                 if "TOTAL CLOSED HARI INI" not in upper_txt and not ("LIST WO" in upper_txt and "CLOSED" in upper_txt):
                     continue
@@ -7743,13 +7925,15 @@ async def fetch_assurance_closing_report(
     detail_blocks.append(gt_block)
     summary_text = "\n\n".join(summary_blocks)
     detail_text = "\n\n".join(detail_blocks)
-    fp = "|".join(sorted(seen_global_inc)) + f":{total_in}:{total_out}"
+    open_tickets = [v for k, v in open_by_inc.items() if k not in seen_global_inc]
+    fp = "|".join(sorted(seen_global_inc)) + f":{total_in}:{total_out}:open={len(open_tickets)}"
     result = {
         "text": detail_text if detail else summary_text,
         "summary_text": summary_text,
         "detail_text": detail_text,
         "total_closed": grand_total,
         "areas_found": area_found,
+        "open_tickets": open_tickets,
         "fingerprint": fp,
     }
     _save_assurance_closing_cache(state_dir, dkey, result)

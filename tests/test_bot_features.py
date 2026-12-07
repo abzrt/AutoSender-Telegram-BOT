@@ -1000,6 +1000,86 @@ async def test_ops_assign_helpers_menus_and_otp_flow(tmp_path) -> None:
     assert worker._otp_future.result() == "123456"
 
 
+def test_assurance_checklist_lists_open_and_separates_closed(tmp_path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from bot import (
+        _save_assurance_closing_cache,
+        format_checklist_recap_text,
+        parse_assurance_open_tickets,
+        render_checklist_list_view,
+        toggle_checklist_option,
+    )
+
+    wita = timezone(timedelta(hours=8))
+    dkey = datetime.now(wita).strftime("%Y-%m-%d")
+
+    combined = (
+        "LIST WO 🎯 A6NNK2 (OPEN)\n"
+        "• OHI [Non SLA]\n"
+        "  1. INC99990001 | 162500000001 | 07/12 08:10 | -\n"
+        "  2. INC99990002 | 162500000002 | 07/12 08:25 | -\n\n"
+        "LIST WO 🎯 A6NNK2 (CLOSED HARI INI)\n"
+        "• OHI [Non SLA]\n"
+        "  1. INC55411910 | 162505301549 | 07/12 07:00 | 07/12 08:30\n"
+        "TOTAL CLOSED HARI INI : 1"
+    )
+    open_list = parse_assurance_open_tickets(combined)
+    assert [x["inc"] for x in open_list] == ["INC99990001", "INC99990002"]
+    assert parse_assurance_open_tickets(
+        "LIST WO 🎯 A6NNK2 (CLOSED HARI INI)\n  1. INC55411910 | 162505301549\nTOTAL CLOSED HARI INI : 1"
+    ) == []
+
+    _save_assurance_closing_cache(
+        tmp_path,
+        dkey,
+        {
+            "summary_text": "summary",
+            "detail_text": (
+                "═══ NNK02 & NNK04 AREA 2 (1) ═══\n"
+                "• OHI [Non SLA]\n"
+                "  1. INC55411910 | 162505301549 | 07/12 07:00 | 07/12 08:30\n"
+            ),
+            "total_closed": 1,
+            "areas_found": ["NNK02 & NNK04 AREA 2"],
+            "open_tickets": [
+                {"inc": "INC99990001", "inet": "162500000001", "area": "NNK02 & NNK04 AREA 2"},
+                {"inc": "INC99990002", "inet": "162500000002", "area": "NNK01 & NNK05 AREA 1"},
+            ],
+            "fingerprint": "fp",
+        },
+    )
+
+    # Tampilan Semua memisahkan Tiket Masuk (Open) dan Sudah Close
+    txt_all, kb_all = render_checklist_list_view(tmp_path, wita, "assurance", page=0, status_filter="all")
+    assert "Masuk: <b>2</b>" in txt_all
+    assert "Close: <b>1</b>" in txt_all
+    assert "📥 TIKET MASUK (OPEN)" in txt_all
+    assert "✅ SUDAH CLOSE" in txt_all
+    assert txt_all.index("INC99990001") < txt_all.index("INC55411910")
+
+    # Tab Masuk hanya menampilkan tiket open
+    txt_open, _ = render_checklist_list_view(tmp_path, wita, "assurance", page=0, status_filter="open")
+    assert "INC99990001" in txt_open and "INC99990002" in txt_open
+    assert "INC55411910" not in txt_open
+
+    # Tab Close hanya menampilkan tiket closed, dan toggle memakai _store_idx yang benar
+    txt_closed, kb_closed = render_checklist_list_view(tmp_path, wita, "assurance", page=0, status_filter="closed")
+    assert "INC55411910" in txt_closed
+    assert "INC99990001" not in txt_closed
+    cbs = [b.callback_data for row in kb_closed.inline_keyboard for b in row]
+    dp_cb = next(cb for cb in cbs if cb.startswith("chk:ltog:assurance:0:") and ":done_progress:closed" in cb)
+    real_idx = int(dp_cb.split(":")[4])
+    toggled = toggle_checklist_option(tmp_path, wita, "assurance", real_idx, "done_progress")
+    assert toggled is not None and toggled["order_id"] == "INC55411910" and toggled["done_progress"] is True
+
+    # Rekap juga memisahkan Tiket Masuk / Open dan Tiket Sudah Close
+    recap = format_checklist_recap_text(tmp_path, wita, "assurance")
+    assert "📥 TIKET MASUK / OPEN (2)" in recap
+    assert "✅ TIKET SUDAH CLOSE (1)" in recap
+    assert recap.index("INC99990001") < recap.index("INC55411910")
+
+
+
 
 
 
