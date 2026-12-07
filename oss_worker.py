@@ -87,13 +87,21 @@ class OssIncidentWorker:
         """Pastikan sesi Playwright sudah login di oss-incident.telkom.co.id; return OSS username."""
         user, pwd, totp_secret = self._credentials()
 
-        await page.goto(OSS_WELCOME_URL, wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(1500)
-        if "oss-incident.telkom.co.id" in page.url and "/login" not in page.url and await page.locator("#findIncidentGlobal").count():
-            return user
+        if self.state_file.exists():
+            try:
+                await page.goto(OSS_WELCOME_URL, wait_until="commit", timeout=60000)
+                await page.wait_for_timeout(2500)
+                if "oss-incident.telkom.co.id" in page.url and "/login" not in page.url and await page.locator("#findIncidentGlobal").count():
+                    return user
+            except Exception as exc:
+                logger.warning("[OSS] Cek sesi awal OSS_WELCOME_URL gagal (%s), lanjut ke SSO login.", exc)
 
-        await page.goto(OSS_SSO_LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(1500)
+        await page.goto(OSS_SSO_LOGIN_URL, wait_until="commit", timeout=60000)
+        await page.wait_for_timeout(2500)
+        try:
+            await page.wait_for_selector("#fake-username, #findIncidentGlobal", timeout=25000)
+        except Exception:
+            pass
 
         if "oss-incident.telkom.co.id" in page.url and "/login" not in page.url and await page.locator("#findIncidentGlobal").count():
             await ctx.storage_state(path=str(self.state_file))
@@ -170,7 +178,13 @@ class OssIncidentWorker:
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(**launch_kwargs)
                 try:
-                    ctx_kwargs: dict[str, Any] = {"viewport": {"width": 1366, "height": 900}}
+                    ctx_kwargs: dict[str, Any] = {
+                        "viewport": {"width": 1366, "height": 900},
+                        "ignore_https_errors": True,
+                    }
+                    proxy_url = os.getenv("OSS_PROXY_URL", "").strip()
+                    if proxy_url:
+                        ctx_kwargs["proxy"] = {"server": proxy_url}
                     if self.state_file.exists():
                         ctx_kwargs["storage_state"] = str(self.state_file)
                     ctx = await browser.new_context(**ctx_kwargs)
