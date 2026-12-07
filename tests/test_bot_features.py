@@ -1096,6 +1096,89 @@ def test_assurance_checklist_lists_open_and_separates_closed(tmp_path) -> None:
     assert recap.index("INC99990001") < recap.index("INC55411910")
 
 
+def test_ops_worker_add_wo_research_and_500_retry(tmp_path, monkeypatch) -> None:
+    import asyncio
+    import httpx
+    from ops_worker import OpsAssignWorker
+
+    async def _run() -> None:
+        # 1. Simulasi INC tidak ada di list awal -> Add WO (dispatch_lookup_assurance) sukses -> test search ulang ketemu
+        w = OpsAssignWorker(tmp_path)
+        monkeypatch.setattr(w, "_ensure_authenticated", AsyncMock(return_value=None))
+        monkeypatch.setattr(w, "_get_lensacore_session", AsyncMock(return_value=("sess_dummy", ["NNK"])))
+
+        get_calls = {"n": 0}
+        post_actions: list[dict] = []
+
+        class FakeLCClient:
+            def __init__(self, *a, **kw):
+                self.headers = dict(kw.get("headers") or {})
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, url, params=None):
+                get_calls["n"] += 1
+                if get_calls["n"] == 1:
+                    return httpx.Response(200, json={"widget": {"data": {"assurance_workorders": [], "workorders": [], "technicians": []}}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "widget": {
+                            "data": {
+                                "assurance_workorders": [
+                                    {"external_id": "INC55698758", "work_zone": "NNK", "status": "OPEN"}
+                                ],
+                                "workorders": [],
+                                "technicians": [{"nik": "16983839", "name": "ARIFIN", "workzone": "NNK"}],
+                            }
+                        }
+                    },
+                )
+
+            async def post(self, url, json=None):
+                post_actions.append(dict(json or {}))
+                return httpx.Response(200, json={"ok": True, "found": False})
+
+        monkeypatch.setattr(httpx, "AsyncClient", FakeLCClient)
+        res = await w.search_order("INC55698758")
+        assert post_actions == [{"action": "dispatch_lookup_assurance", "inc": "INC55698758"}]
+        assert get_calls["n"] == 2
+        assert res["sto"] == "NNK"
+        assert res["order"]["external_id"] == "INC55698758"
+        assert res["order"]["_ops_kind"] == "asr"
+
+        # 2. Simulasi fallback /api/reassign-manual/ff HTTP 500 sekali lalu 200 OK saat retry
+        w2 = OpsAssignWorker(tmp_path)
+        monkeypatch.setattr(w2, "_ensure_authenticated", AsyncMock(return_value=None))
+        monkeypatch.setattr(w2, "_search_order_lensacore", AsyncMock(return_value=None))
+
+        ff_calls = {"n": 0}
+
+        class FakeOpsClient:
+            cookies = httpx.Cookies()
+
+            async def post(self, url, json=None, headers=None):
+                if url == "/api/reassign-manual/ff":
+                    ff_calls["n"] += 1
+                    if ff_calls["n"] == 1:
+                        return httpx.Response(500, text="Internal Server Error")
+                    return httpx.Response(200, json={"Ticket ID": "INC55699373", "Work Zone": "TRK"})
+                return httpx.Response(200, json=[{"value": "16983839", "label": "ARIFIN - 16983839"}])
+
+        monkeypatch.setattr(w2, "_get_client", lambda: FakeOpsClient())
+        res2 = await w2.search_order("INC55699373")
+        assert ff_calls["n"] == 2
+        assert res2["sto"] == "TRK"
+        assert len(res2["technicians"]) == 1
+
+    asyncio.run(_run())
+
+
+
 
 
 

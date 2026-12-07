@@ -515,7 +515,7 @@ class OpsAssignWorker:
                             "technicians": self._build_lensacore_techs(wd, allowed_stos),
                         }
 
-            # 2. Fallback outside-week lookup (dispatch_lookup_assurance / dispatch_lookup_wo)
+            # 2. Fallback '+ Add WO' lookup (dispatch_lookup_assurance / dispatch_lookup_wo)
             is_inc = clean_q.startswith("INC")
             lookup_body = (
                 {"action": "dispatch_lookup_assurance", "inc": clean_q}
@@ -523,6 +523,12 @@ class OpsAssignWorker:
                 else {"action": "dispatch_lookup_wo", "wonum": clean_q}
             )
             r_lu = await lc.post(f"/api/widgets/{LENSACORE_WIDGET_ID}/action", json=lookup_body)
+            if r_lu.status_code == 401:
+                tok, areas = await self._get_lensacore_session(client, notify_otp_cb, force_refresh=True)
+                lc.headers["Authorization"] = f"Bearer {tok}"
+                r_lu = await lc.post(f"/api/widgets/{LENSACORE_WIDGET_ID}/action", json=lookup_body)
+            if r_lu.status_code == 403:
+                logger.info("[OPS] Add WO lookup %s -> HTTP 403 (%s)", clean_q, (r_lu.text or "")[:160])
             if r_lu.status_code == 200:
                 lu = r_lu.json() or {}
                 has_hit = bool(
@@ -578,6 +584,42 @@ class OpsAssignWorker:
                         "sto": order_sto,
                         "technicians": self._build_lensacore_techs(wd_ref, allowed_stos),
                     }
+                # Jika Add WO sukses tanpa payload lengkap, lakukan test search ulang di w_dispatch_list
+                if not lu.get("error"):
+                    for sto in areas:
+                        rw2 = await lc.get(
+                            f"/api/widgets/{LENSACORE_WIDGET_ID}",
+                            params={"area_id": sto, "include_workorders": "1", "include_assurance": "1"},
+                        )
+                        if rw2.status_code != 200:
+                            continue
+                        wd2 = (rw2.json() or {}).get("widget", {}).get("data", {})
+                        if not isinstance(wd2, dict):
+                            continue
+                        for item in wd2.get("assurance_workorders") or []:
+                            if not isinstance(item, dict):
+                                continue
+                            keys = (item.get("external_id"), item.get("ticket_id"), item.get("wonum"), item.get("service_num"))
+                            if any(str(v or "").strip().upper() == clean_q for v in keys):
+                                order_sto = str(item.get("work_zone") or sto).strip().upper()
+                                return {
+                                    "query": clean_q,
+                                    "order": {**item, "_ops_kind": "asr"},
+                                    "sto": order_sto,
+                                    "technicians": self._build_lensacore_techs(wd2, allowed_stos),
+                                }
+                        for item in wd2.get("workorders") or []:
+                            if not isinstance(item, dict):
+                                continue
+                            keys = (item.get("wonum"), item.get("parent_wonum"), item.get("scorderno"), item.get("servicenum"))
+                            if any(str(v or "").strip().upper() == clean_q for v in keys):
+                                order_sto = str(item.get("sto") or sto).strip().upper()
+                                return {
+                                    "query": clean_q,
+                                    "order": {**item, "_ops_kind": "ff"},
+                                    "sto": order_sto,
+                                    "technicians": self._build_lensacore_techs(wd2, allowed_stos),
+                                }
         return None
 
     async def search_order(
@@ -614,6 +656,13 @@ class OpsAssignWorker:
             )
             if r_ff.status_code in (302, 401, 419):
                 await self._perform_login_and_otp(client, notify_otp_cb)
+                r_ff = await client.post(
+                    "/api/reassign-manual/ff",
+                    json={"q": clean_q},
+                    headers=self._xsrf_headers(client),
+                )
+            elif r_ff.status_code >= 500:
+                await asyncio.sleep(1.0)
                 r_ff = await client.post(
                     "/api/reassign-manual/ff",
                     json={"q": clean_q},
