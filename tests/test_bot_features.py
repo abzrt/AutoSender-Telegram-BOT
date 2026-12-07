@@ -1178,6 +1178,37 @@ def test_ops_worker_add_wo_research_and_500_retry(tmp_path, monkeypatch) -> None
     asyncio.run(_run())
 
 
+def test_render_ops_addwo_view_matches_modal() -> None:
+    from bot import _render_ops_addwo_view
+
+    sess = {
+        "query": "INC55700046",
+        "origin": "assur",
+        "add_wo_meta": {
+            "kind": "assurance",
+            "inc": "INC55700046",
+            "status": "BACKEND",
+            "reported_date": "2026-12-07 08:31",
+            "booking_id": None,
+            "current_chief": "16971642",
+            "description": "162505215544 _ LOSS MERAH _ HVC Gold",
+            "already_assigned": True,
+            "found": False,
+        },
+    }
+    txt, kb = _render_ops_addwo_view(sess)
+    assert "Add WO — <code>INC55700046</code>" in txt
+    assert "Status:</b> <code>BACKEND</code>" in txt
+    assert "Current chief:</b> <code>16971642</code>" in txt
+    assert "Already assigned to <b>16971642</b>" in txt
+    cbs = [b.callback_data for row in kb.inline_keyboard for b in row]
+    labels = [b.text for row in kb.inline_keyboard for b in row]
+    assert "ops:addwo:pick" in cbs
+    assert "ops:addwo:assur" in cbs
+    assert any("Re-push / Pilih Teknisi" in l for l in labels)
+
+
+
 
 
 

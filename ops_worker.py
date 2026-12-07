@@ -712,6 +712,126 @@ class OpsAssignWorker:
                 "technicians": technicians,
             }
 
+    async def add_wo_lookup(
+        self,
+        query: str,
+        notify_otp_cb: Callable[[str], Awaitable[None]] | None = None,
+        *,
+        allowed_stos: set[str] | list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Lookup langsung melalui fitur '+ Add WO' Lensa Core (dispatch_lookup_assurance / dispatch_lookup_wo)."""
+        clean_q = (query or "").strip().upper()
+        if not clean_q:
+            raise ValueError("Nomor WO / INC tidak boleh kosong.")
+
+        async with self._get_lock():
+            client = self._get_client()
+            await self._ensure_authenticated(client, notify_otp_cb)
+            tok, areas = await self._get_lensacore_session(client, notify_otp_cb)
+            hdrs = {
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json",
+                "Origin": OPS_BASE_URL,
+                "Referer": f"{OPS_BASE_URL}/",
+            }
+            is_inc = clean_q.startswith("INC")
+            lookup_body = (
+                {"action": "dispatch_lookup_assurance", "inc": clean_q}
+                if is_inc
+                else {"action": "dispatch_lookup_wo", "wonum": clean_q}
+            )
+            async with httpx.AsyncClient(base_url=LENSACORE_BASE_URL, timeout=30.0, headers=hdrs) as lc:
+                r_lu = await lc.post(f"/api/widgets/{LENSACORE_WIDGET_ID}/action", json=lookup_body)
+                if r_lu.status_code == 401:
+                    tok, areas = await self._get_lensacore_session(client, notify_otp_cb, force_refresh=True)
+                    lc.headers["Authorization"] = f"Bearer {tok}"
+                    r_lu = await lc.post(f"/api/widgets/{LENSACORE_WIDGET_ID}/action", json=lookup_body)
+
+                lu: dict[str, Any] = {}
+                try:
+                    raw_lu = r_lu.json()
+                    if isinstance(raw_lu, dict):
+                        lu = raw_lu
+                except Exception:
+                    pass
+
+                if r_lu.status_code != 200 or (lu.get("error") and not lu.get("already_assigned")):
+                    err_msg = str(lu.get("error") or lu.get("message") or f"HTTP {r_lu.status_code}").strip()
+                    raise RuntimeError(f"Add WO '{clean_q}': {err_msg}")
+
+                kind = str(lu.get("kind") or ("assurance" if is_inc else "fulfillment")).lower()
+                order_sto = str(lu.get("workzone") or (areas[0] if areas else "NNK")).strip().upper()
+                wd_ref: dict[str, Any] = {}
+                for sto in ([order_sto] + [a for a in areas if a != order_sto]):
+                    rw = await lc.get(
+                        f"/api/widgets/{LENSACORE_WIDGET_ID}",
+                        params={"area_id": sto, "include_workorders": "1", "include_assurance": "1"},
+                    )
+                    if rw.status_code == 200:
+                        wd_try = (rw.json() or {}).get("widget", {}).get("data", {})
+                        if isinstance(wd_try, dict) and (wd_try.get("technicians") or wd_try.get("reassign_technicians")):
+                            wd_ref = wd_try
+                            break
+
+                bdate = str(lu.get("booking_date") or lu.get("bookingdate") or "")[:10]
+                if kind == "assurance":
+                    ext_id = str(lu.get("external_id") or clean_q).strip()
+                    raw_wo = str(lu.get("wonum") or "").strip()
+                    mapped_wo = "" if (not raw_wo or raw_wo.upper() == ext_id.upper() or raw_wo.upper().startswith("INC")) else raw_wo
+                    mapped: dict[str, Any] = {
+                        "chief": str(lu.get("current_chief") or ""),
+                        "chief_name": lu.get("name"),
+                        "wonum": mapped_wo,
+                        "external_id": ext_id,
+                        "ticket_id": ext_id,
+                        "booking_date": bdate,
+                        "booking_id": lu.get("booking_id"),
+                        "status": str(lu.get("status") or ""),
+                        "customer_segment": lu.get("customer_segment"),
+                        "summary": lu.get("description"),
+                        "reported_date": lu.get("reported_date"),
+                        "work_zone": order_sto,
+                        "_ops_kind": "asr",
+                    }
+                else:
+                    wo_num = str(lu.get("wonum") or clean_q).strip()
+                    ext_id = wo_num
+                    mapped = {
+                        "labor": str(lu.get("current_chief") or lu.get("nik") or ""),
+                        "wonum": wo_num,
+                        "parent_wonum": wo_num,
+                        "description": str(lu.get("description") or ""),
+                        "status": str(lu.get("status") or ""),
+                        "bookingdate": bdate,
+                        "chief_code": lu.get("current_chief"),
+                        "bookingid": lu.get("booking_id"),
+                        "sto": order_sto,
+                        "_ops_kind": "ff",
+                    }
+
+                self._save_cookies_from_client(client)
+                self.session_active = True
+                self.last_keepalive_at = self._now_wita().strftime("%H:%M WITA")
+                return {
+                    "query": clean_q,
+                    "order": mapped,
+                    "sto": order_sto,
+                    "technicians": self._build_lensacore_techs(wd_ref, allowed_stos),
+                    "add_wo_meta": {
+                        "kind": kind,
+                        "inc": ext_id,
+                        "wonum": str(lu.get("wonum") or "").strip(),
+                        "status": str(lu.get("status") or "").strip(),
+                        "reported_date": str(lu.get("reported_date") or "").strip(),
+                        "booking_date": str(lu.get("booking_date") or lu.get("bookingdate") or "").strip(),
+                        "booking_id": lu.get("booking_id"),
+                        "current_chief": str(lu.get("current_chief") or "").strip(),
+                        "description": str(lu.get("description") or "").strip(),
+                        "already_assigned": bool(lu.get("already_assigned")),
+                        "found": bool(lu.get("found")),
+                    },
+                }
+
     async def assign_order(
         self,
         order_data: dict[str, Any],

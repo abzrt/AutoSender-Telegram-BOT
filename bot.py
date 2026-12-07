@@ -325,6 +325,7 @@ def build_assurance_menu_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("📊 List Closing Tiket", callback_data="assur:closing")],
             [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:assurance:0")],
             [InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur")],
+            [InlineKeyboardButton("➕ Add WO (Lensa Ops)", callback_data="ops:addwo:assur")],
             [InlineKeyboardButton("🔍 Cek Status Tiket (INC)", callback_data="ops:status:assur")],
             [
                 InlineKeyboardButton("✨ Buat Jadwal Assurance", callback_data="custom:new"),
@@ -4818,7 +4819,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         data == "menu:home"
         or data.startswith("prov:ont:doreboot:")
         or data.startswith("ops:page:")
-        or data in ("ops:resetfilter", "ops:backpicker", "ops:statusref", "sto:frompicker", "tech:otpunlink")
+        or data in ("ops:resetfilter", "ops:backpicker", "ops:statusref", "ops:addwo:pick", "sto:frompicker", "tech:otpunlink")
         or data.startswith("ops:pick:")
         or data.startswith("ops:confirm:")
         or data.startswith("sto:tog:")
@@ -5155,6 +5156,24 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 except ValueError:
                     page = 0
             sess["page"] = page
+            text, markup = _render_ops_picker_view(sess)
+            try:
+                await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+            except BadRequest as exc:
+                if "Message is not modified" not in str(exc):
+                    raise
+        return
+
+    if data == "ops:addwo:pick":
+        chat = update.effective_chat
+        if chat:
+            sess = context.bot_data.get("ops_pending", {}).get(chat.id)
+            if not sess:
+                await query.edit_message_text(
+                    "Sesi Add WO sudah berakhir. Mulai lagi dari menu Assurance.",
+                    reply_markup=build_back_menu_keyboard(),
+                )
+                return
             text, markup = _render_ops_picker_view(sess)
             try:
                 await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
@@ -8516,6 +8535,62 @@ def _render_ops_picker_view(session: dict[str, Any]) -> tuple[str, InlineKeyboar
     return summary + prompt_line, InlineKeyboardMarkup(buttons)
 
 
+def _render_ops_addwo_view(session: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Bangun tampilan kartu hasil '+ Add WO' seperti modal Lensa Ops (status, chief, deskripsi, tombol Re-push / Pilih Teknisi)."""
+    query_text = str(session.get("query") or "")
+    meta: dict[str, Any] = session.get("add_wo_meta") or {}
+    origin = str(session.get("origin") or "assur")
+    is_asr = str(meta.get("kind") or ("assurance" if query_text.upper().startswith("INC") else "fulfillment")).lower() == "assurance"
+    title_id = str(meta.get("inc") or meta.get("wonum") or query_text).strip()
+    status_val = str(meta.get("status") or "—").strip() or "—"
+    date_lbl = "Reported date" if is_asr else "Schedule"
+    date_val = str((meta.get("reported_date") if is_asr else meta.get("booking_date")) or "—").strip() or "—"
+    booking_id = str(meta.get("booking_id") or "—").strip() or "—"
+    chief = str(meta.get("current_chief") or "—").strip() or "—"
+    desc = str(meta.get("description") or "").strip()
+    if len(desc) > 500:
+        desc = desc[:497] + "..."
+
+    lines = [
+        f"<b>➕ Add WO — <code>{html.escape(title_id)}</code></b>",
+        "",
+    ]
+    if is_asr:
+        lines.append(f"• <b>INC:</b> <code>{html.escape(title_id)}</code>")
+    else:
+        lines.append(f"• <b>WO:</b> <code>{html.escape(title_id)}</code>")
+    lines.extend(
+        [
+            f"• <b>Status:</b> <code>{html.escape(status_val)}</code>",
+            f"• <b>{date_lbl}:</b> <code>{html.escape(date_val)}</code>",
+            f"• <b>Booking ID:</b> <code>{html.escape(booking_id)}</code>",
+            f"• <b>Current chief:</b> <code>{html.escape(chief)}</code>",
+        ]
+    )
+    if desc:
+        lines.extend(["", f"<code>{html.escape(desc)}</code>"])
+
+    already = bool(meta.get("already_assigned")) or (chief != "—")
+    if already and chief != "—":
+        lines.extend(["", f"<i>Already assigned to <b>{html.escape(chief)}</b> — re-push or pick another.</i>"])
+        pick_lbl = "👷 Re-push / Pilih Teknisi"
+    else:
+        lines.extend(["", "<i>No technician assigned — pick one to assign.</i>"])
+        pick_lbl = "👷 Pilih Teknisi"
+
+    back_cb = "menu:home" if session.get("is_tech_only") else ("menu:assurance" if origin == "assur" else "menu:provisioning")
+    markup = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(pick_lbl, callback_data="ops:addwo:pick")],
+            [
+                InlineKeyboardButton("🔍 Search another", callback_data=f"ops:addwo:{origin}"),
+                InlineKeyboardButton("⬅️ Kembali", callback_data=back_cb),
+            ],
+        ]
+    )
+    return "\n".join(lines), markup
+
+
 def _spawn_ops_search_task(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
@@ -8526,6 +8601,7 @@ def _spawn_ops_search_task(
     origin: str = "prov",
     auto_tech_info: dict[str, str] | None = None,
     is_tech_only: bool = False,
+    add_wo_mode: bool = False,
 ) -> None:
     """Cari WO/INC + daftar teknisi di ops.tacc.id di background agar /otpops tidak terblokir."""
     config: BotConfig = context.bot_data["config"]
@@ -8538,7 +8614,10 @@ def _spawn_ops_search_task(
         try:
             active_stos = load_sto_filter(config.schedules_file.parent)
             try:
-                res = await worker.search_order(query_text, _notify_otp, allowed_stos=AVAILABLE_STOS)
+                if add_wo_mode:
+                    res = await worker.add_wo_lookup(query_text, _notify_otp, allowed_stos=AVAILABLE_STOS)
+                else:
+                    res = await worker.search_order(query_text, _notify_otp, allowed_stos=AVAILABLE_STOS)
             except Exception as first_exc:
                 if query_text.upper().startswith(("AO", "SC")):
                     wfm_worker: WfmFlowWorker | None = context.bot_data.get("wfm_worker")
@@ -8613,9 +8692,10 @@ def _spawn_ops_search_task(
                 "origin": origin,
                 "is_tech_only": is_tech_only,
                 "tech_locked": tech_locked,
+                "add_wo_meta": res.get("add_wo_meta") or {},
             }
             context.bot_data.setdefault("ops_pending", {})[chat_id] = sess
-            text, markup = _render_ops_picker_view(sess)
+            text, markup = _render_ops_addwo_view(sess) if add_wo_mode else _render_ops_picker_view(sess)
             await status_msg.edit_text(text, parse_mode="HTML", reply_markup=markup)
         except Exception as exc:
             err_html = (
@@ -8623,18 +8703,19 @@ def _spawn_ops_search_task(
                 f"<code>{html.escape(str(exc))}</code>"
             )
             back_cb = "menu:home" if is_tech_only else ("menu:assurance" if origin == "assur" else "menu:provisioning")
+            retry_cb = f"ops:addwo:{origin}" if add_wo_mode else f"ops:assign:{origin}"
+            err_rows = [
+                [
+                    InlineKeyboardButton("🔄 Coba Lagi", callback_data=retry_cb),
+                    InlineKeyboardButton("➕ Add WO", callback_data=f"ops:addwo:{origin}"),
+                ],
+                [InlineKeyboardButton("⬅️ Kembali", callback_data=back_cb)],
+            ]
             try:
                 await status_msg.edit_text(
                     err_html,
                     parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup(
-                        [
-                            [
-                                InlineKeyboardButton("🔄 Coba Lagi", callback_data=f"ops:assign:{origin}"),
-                                InlineKeyboardButton("⬅️ Kembali", callback_data=back_cb),
-                            ]
-                        ]
-                    ),
+                    reply_markup=InlineKeyboardMarkup(err_rows),
                 )
             except TelegramError:
                 await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
@@ -8743,7 +8824,17 @@ async def ops_assign_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await query.answer()
 
     origin = "prov" if (is_prov_tech or (is_admin(update, config, context.bot_data) and not query.data.endswith(":assur"))) else "assur"
+    is_addwo = query.data.startswith("ops:addwo:")
     context.user_data["ops_origin"] = origin
+    context.user_data["ops_mode"] = "addwo" if is_addwo else "assign"
+    if is_addwo:
+        await query.edit_message_text(
+            "<b>➕ Add WO — Lensa Ops</b>\n\n"
+            "Enter WO or INC number (contoh: <code>INC55700046</code> atau <code>WO069272106</code>):",
+            parse_mode="HTML",
+            reply_markup=build_cancel_keyboard(),
+        )
+        return OPS_ASK_QUERY
     title = "👷 Assign WO / AO / SC (Lensa Ops)" if origin == "prov" else "👷 Assign INC Assurance (Lensa Ops)"
     example = "<code>WO069272106</code>, <code>AO...</code>, atau <code>SC...</code>" if origin == "prov" else "<code>INC55411910</code>"
     await query.edit_message_text(
@@ -8787,9 +8878,10 @@ async def ops_receive_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             )
             return OPS_ASK_QUERY
     origin = ("prov" if tech_div == "PROVISIONING" else "assur") if tech_only else str(context.user_data.pop("ops_origin", "assur" if q_up.startswith("INC") else "prov"))
+    add_wo_mode = str(context.user_data.pop("ops_mode", "assign")) == "addwo"
 
     status_msg = await update.message.reply_html(
-        f"⏳ <b>Mencari order</b> <code>{html.escape(query_text)}</code> di Lensa Ops (ops.tacc.id)..."
+        f"⏳ <b>{'Add WO' if add_wo_mode else 'Mencari order'}</b> <code>{html.escape(query_text)}</code> di Lensa Ops (ops.tacc.id)..."
     )
     _spawn_ops_search_task(
         context,
@@ -8800,6 +8892,7 @@ async def ops_receive_query(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         origin=origin,
         auto_tech_info=auto_tech,
         is_tech_only=tech_only,
+        add_wo_mode=add_wo_mode,
     )
     return ConversationHandler.END
 
@@ -10102,7 +10195,7 @@ def main() -> None:
             CallbackQueryHandler(ont_ask_start, pattern=r"^prov:ont:(restart|ukur)$"),
             CommandHandler(["restartont", "rebootont"], cmd_restartont),
             CommandHandler(["ukuront", "ukur"], cmd_ukuront),
-            CallbackQueryHandler(ops_assign_start, pattern=r"^ops:assign:(prov|assur)$"),
+            CallbackQueryHandler(ops_assign_start, pattern=r"^ops:(?:assign|addwo):(prov|assur)$"),
             CallbackQueryHandler(ops_status_start, pattern=r"^ops:status:(prov|assur)$"),
             CallbackQueryHandler(ops_filter_start, pattern=r"^ops:filter$"),
             CallbackQueryHandler(ops_reason_start, pattern=r"^ops:reason$"),
