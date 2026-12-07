@@ -270,9 +270,30 @@ class OssIncidentWorker:
                     if status_cb:
                         await status_cb(f"🔎 Mencari <code>{clean_inc}</code> di Find Incident OSS...")
                     find_inp = page.locator("#findIncidentGlobal")
-                    await find_inp.wait_for(state="visible", timeout=15000)
-                    await find_inp.fill(clean_inc)
-                    await find_inp.press("Enter")
+                    if not await find_inp.is_visible():
+                        await page.goto(OSS_WELCOME_URL, wait_until="domcontentloaded", timeout=30000)
+                        await page.wait_for_timeout(2000)
+                    if await find_inp.is_visible():
+                        await find_inp.fill(clean_inc)
+                        await find_inp.press("Enter")
+                    else:
+                        await page.evaluate(
+                            """(inc) => {
+                                const el = document.getElementById('findIncidentGlobal');
+                                if (!el) return;
+                                el.style.display = 'block';
+                                el.value = inc;
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                                if (window.jQuery) {
+                                    const e = window.jQuery.Event('keypress', { which: 13, keyCode: 13 });
+                                    window.jQuery(el).trigger(e);
+                                    const e2 = window.jQuery.Event('keyup', { which: 13, keyCode: 13 });
+                                    window.jQuery(el).trigger(e2);
+                                }
+                            }""",
+                            clean_inc,
+                        )
                     await page.wait_for_timeout(4000)
 
                     if "viewFindIncedent" not in page.url and "id=" not in page.url:
