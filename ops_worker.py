@@ -891,20 +891,40 @@ class OpsAssignWorker:
                         lc.headers["Authorization"] = f"Bearer {tok}"
                         r_act = await lc.post(f"/api/widgets/{LENSACORE_WIDGET_ID}/action", json=action_payload)
 
+                    body_txt = (r_act.text or "").strip()
+                    parsed_body: Any = body_txt
+                    try:
+                        parsed_body = r_act.json()
+                    except Exception:
+                        pass
+                    ok_flag = r_act.status_code < 400 and (not isinstance(parsed_body, dict) or parsed_body.get("ok") is not False)
+                    if not ok_flag and ops_kind == "asr" and r_act.status_code >= 500 and ext_id:
+                        try:
+                            r_chk = await lc.post(
+                                f"/api/widgets/{LENSACORE_WIDGET_ID}/action",
+                                json={"action": "dispatch_lookup_assurance", "inc": ext_id},
+                            )
+                            if r_chk.status_code == 200:
+                                chk_lu = r_chk.json() or {}
+                                if str(chk_lu.get("current_chief") or "").strip() == clean_nik:
+                                    self._save_cookies_from_client(client)
+                                    return {
+                                        "ok": True,
+                                        "status_code": 200,
+                                        "response": "Berhasil di-assign (terverifikasi di Lensa Ops)",
+                                    }
+                        except Exception:
+                            pass
+
                 self._save_cookies_from_client(client)
-                body_txt = (r_act.text or "").strip()
-                parsed_body: Any = body_txt
-                try:
-                    parsed_body = r_act.json()
-                except Exception:
-                    pass
-                ok_flag = r_act.status_code < 400 and (not isinstance(parsed_body, dict) or parsed_body.get("ok") is not False)
                 if not ok_flag:
                     err_msg = (
                         (parsed_body.get("error") or parsed_body.get("message"))
                         if isinstance(parsed_body, dict)
                         else body_txt[:200]
                     )
+                    if "laravel.log" in str(err_msg).lower():
+                        err_msg = "Server Lensa Ops gangguan saat menulis laravel.log. Coba cek status atau ulangi beberapa saat."
                     raise RuntimeError(f"Reassign Lensa Ops gagal (HTTP {r_act.status_code}): {err_msg}")
                 msg_text = (
                     (parsed_body.get("message") or "Berhasil di-assign")
