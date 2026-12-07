@@ -1292,6 +1292,23 @@ def test_oss_fallback_only_triggers_in_add_wo_mode(tmp_path, monkeypatch) -> Non
             await asyncio.sleep(0)
         assert calls["oss"] == 0
 
+        # 4. Bridge queue: poll_next_bridge_job + submit_bridge_result
+        ow2 = OssIncidentWorker(tmp_path)
+        assert ow2.is_bridge_online() is False
+        assert ow2.poll_next_bridge_job() is None
+        assert ow2.is_bridge_online() is True
+
+        async def _bridge_consumer() -> None:
+            await orig_sleep(0)
+            job = ow2.poll_next_bridge_job()
+            assert job is not None and job["inc"] == "INC55704980"
+            assert ow2.submit_bridge_result(job["job_id"], {"ok": True, "inc": job["inc"], "message": "WO OK"}) is True
+
+        consumer_task = asyncio.create_task(_bridge_consumer())
+        bridge_res = await ow2.create_wo_for_incident("INC55704980")
+        await consumer_task
+        assert bridge_res["ok"] is True and bridge_res["message"] == "WO OK"
+
     asyncio.run(_run())
 
 

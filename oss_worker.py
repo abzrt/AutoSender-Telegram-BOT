@@ -14,6 +14,9 @@ import asyncio
 import logging
 import os
 import re
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -36,6 +39,37 @@ class OssIncidentWorker:
         self._locks: dict[int, asyncio.Lock] = {}
         self._otp_future: asyncio.Future[str] | None = None
         self.waiting_for_otp: bool = False
+        self._bridge_lock = threading.Lock()
+        self._bridge_last_seen: float = 0.0
+        self._bridge_queue: list[dict[str, str]] = []
+        self._bridge_waiters: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]] = {}
+
+    def is_bridge_online(self, max_age_sec: float = 20.0) -> bool:
+        return (time.time() - self._bridge_last_seen) <= max_age_sec
+
+    def poll_next_bridge_job(self) -> dict[str, str] | None:
+        """Dipanggil oleh oss_bridge.py (PC lokal IP Indonesia) untuk mengambil antrean job OSS."""
+        with self._bridge_lock:
+            self._bridge_last_seen = time.time()
+            if self._bridge_queue:
+                return self._bridge_queue.pop(0)
+            return None
+
+    def submit_bridge_result(self, job_id: str, payload: dict[str, Any]) -> bool:
+        """Terima hasil eksekusi dari oss_bridge.py dan bangunkan coroutine yang menunggu."""
+        with self._bridge_lock:
+            self._bridge_last_seen = time.time()
+            waiter = self._bridge_waiters.pop(job_id, None)
+        if waiter is None:
+            return False
+        loop, fut = waiter
+
+        def _resolve() -> None:
+            if not fut.done():
+                fut.set_result(payload)
+
+        loop.call_soon_threadsafe(_resolve)
+        return True
 
     def _get_lock(self) -> asyncio.Lock:
         lid = id(asyncio.get_running_loop())
@@ -158,11 +192,40 @@ class OssIncidentWorker:
         inc_number: str,
         notify_otp_cb: Callable[[str], Awaitable[None]] | None = None,
         status_cb: Callable[[str], Awaitable[None]] | None = None,
+        *,
+        use_bridge: bool = True,
     ) -> dict[str, Any]:
         """Buka INC di OSS Incident -> Take Ownership -> klik '+' Atribut Workorder."""
         clean_inc = (inc_number or "").strip().upper()
         if not clean_inc.startswith("INC"):
             raise ValueError("Nomor tiket harus berawalan INC.")
+
+        if use_bridge and self.is_bridge_online():
+            job_id = uuid.uuid4().hex[:12]
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            with self._bridge_lock:
+                self._bridge_waiters[job_id] = (loop, fut)
+                self._bridge_queue.append({"job_id": job_id, "inc": clean_inc})
+            if status_cb:
+                await status_cb(
+                    f"🖥️ Mengirim tugas OSS Incident <code>{clean_inc}</code> ke Bridge PC Lokal (IP Indonesia)..."
+                )
+            try:
+                res = await asyncio.wait_for(fut, timeout=120)
+            except asyncio.TimeoutError as exc:
+                with self._bridge_lock:
+                    self._bridge_waiters.pop(job_id, None)
+                    self._bridge_queue = [j for j in self._bridge_queue if j.get("job_id") != job_id]
+                raise RuntimeError("Timeout menunggu respons dari Bridge OSS Lokal (120 detik).") from exc
+            if not res.get("ok"):
+                raise RuntimeError(str(res.get("error") or "Eksekusi OSS di Bridge PC Lokal gagal."))
+            return res
+
+        if use_bridge and os.getenv("OSS_REQUIRE_BRIDGE", "").strip() == "1":
+            raise RuntimeError(
+                "Bridge OSS Lokal (PC Indonesia) belum aktif. Jalankan start_oss_bridge.bat di PC Anda lalu coba lagi."
+            )
 
         from playwright.async_api import async_playwright
 

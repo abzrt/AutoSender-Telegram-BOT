@@ -6261,6 +6261,19 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
             self.end_headers()
 
         def do_GET(self) -> None:
+            if self.path.startswith("/api/oss/next"):
+                if expected_api_key:
+                    req_key = (self.headers.get("X-Ading-Key") or "").strip()
+                    if req_key != expected_api_key:
+                        self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                        return
+                cfg = application.bot_data["config"]
+                ow: OssIncidentWorker = application.bot_data.setdefault(
+                    "oss_worker", OssIncidentWorker(cfg.schedules_file.parent)
+                )
+                job = ow.poll_next_bridge_job()
+                self._send_json(200, {"ok": True, "job": job})
+                return
             if self.path.startswith("/health") or self.path == "/":
                 kg = application.bot_data.get("known_groups", {})
                 worker = application.bot_data.get("wfm_worker")
@@ -6281,11 +6294,13 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
         def do_POST(self) -> None:
             is_psb_sync = self.path.startswith("/api/psb/sync")
             is_assur_closing = self.path.startswith("/api/assurance/closing")
+            is_oss_result = self.path.startswith("/api/oss/result")
             if not (
                 self.path.startswith("/api/ading/dispatch")
                 or self.path.startswith("/api/wfm/dispatch")
                 or is_psb_sync
                 or is_assur_closing
+                or is_oss_result
             ):
                 self._send_json(404, {"ok": False, "error": "Not found"})
                 return
@@ -6294,6 +6309,21 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
                 if req_key != expected_api_key:
                     self._send_json(401, {"ok": False, "error": "Unauthorized: X-Ading-Key tidak valid"})
                     return
+            if is_oss_result:
+                try:
+                    content_len = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(content_len) if content_len > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                    job_id = str(body.get("job_id") or "").strip()
+                    cfg = application.bot_data["config"]
+                    ow: OssIncidentWorker = application.bot_data.setdefault(
+                        "oss_worker", OssIncidentWorker(cfg.schedules_file.parent)
+                    )
+                    matched = ow.submit_bridge_result(job_id, body)
+                    self._send_json(200, {"ok": True, "matched": matched})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
             if is_assur_closing:
                 try:
                     content_len = int(self.headers.get("Content-Length", "0"))
