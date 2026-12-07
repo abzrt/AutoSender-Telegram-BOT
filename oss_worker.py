@@ -41,11 +41,18 @@ class OssIncidentWorker:
         self.waiting_for_otp: bool = False
         self._bridge_lock = threading.Lock()
         self._bridge_last_seen: float = 0.0
+        self.bridge_enabled: bool = True
         self._bridge_queue: list[dict[str, str]] = []
         self._bridge_waiters: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]] = {}
 
-    def is_bridge_online(self, max_age_sec: float = 20.0) -> bool:
+    def set_bridge_enabled(self, enabled: bool) -> None:
+        self.bridge_enabled = bool(enabled)
+
+    def is_bridge_connected(self, max_age_sec: float = 20.0) -> bool:
         return (time.time() - self._bridge_last_seen) <= max_age_sec
+
+    def is_bridge_online(self, max_age_sec: float = 20.0) -> bool:
+        return self.bridge_enabled and self.is_bridge_connected(max_age_sec=max_age_sec)
 
     def poll_next_bridge_job(self) -> dict[str, str] | None:
         """Dipanggil oleh oss_bridge.py (PC lokal IP Indonesia) untuk mengambil antrean job OSS."""
@@ -199,6 +206,9 @@ class OssIncidentWorker:
         clean_inc = (inc_number or "").strip().upper()
         if not clean_inc.startswith("INC"):
             raise ValueError("Nomor tiket harus berawalan INC.")
+
+        if use_bridge and not self.bridge_enabled:
+            raise RuntimeError("OSS Bridge sedang dinonaktifkan (OFF). Aktifkan melalui tombol Start OSS Bridge di bot.")
 
         if use_bridge and self.is_bridge_online():
             job_id = uuid.uuid4().hex[:12]

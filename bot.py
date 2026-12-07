@@ -319,15 +319,31 @@ def build_ading_menu_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def build_assurance_menu_keyboard() -> InlineKeyboardMarkup:
+def _is_oss_owner(update: Update) -> bool:
+    """Hanya izinkan Telegram User ID pemilik utama (default 217411824 / OSS_OWNER_ID) untuk kontrol OSS Bridge."""
+    user = update.effective_user
+    if not user:
+        return False
+    try:
+        owner_id = int(os.getenv("OSS_OWNER_ID", "217411824").strip() or "217411824")
+    except ValueError:
+        owner_id = 217411824
+    return int(user.id) == owner_id
+
+
+def build_assurance_menu_keyboard(show_oss_ctrl: bool = False) -> InlineKeyboardMarkup:
     """Sub-menu Assurance."""
-    return InlineKeyboardMarkup(
+    rows = [
+        [InlineKeyboardButton("📊 List Closing Tiket", callback_data="assur:closing")],
+        [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:assurance:0")],
+        [InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur")],
+        [InlineKeyboardButton("➕ Add WO (Lensa Ops)", callback_data="ops:addwo:assur")],
+        [InlineKeyboardButton("🔍 Cek Status Tiket (INC)", callback_data="ops:status:assur")],
+    ]
+    if show_oss_ctrl:
+        rows.append([InlineKeyboardButton("🖥️ OSS Bridge (Start/Stop)", callback_data="oss:bridge:menu")])
+    rows.extend(
         [
-            [InlineKeyboardButton("📊 List Closing Tiket", callback_data="assur:closing")],
-            [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:assurance:0")],
-            [InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur")],
-            [InlineKeyboardButton("➕ Add WO (Lensa Ops)", callback_data="ops:addwo:assur")],
-            [InlineKeyboardButton("🔍 Cek Status Tiket (INC)", callback_data="ops:status:assur")],
             [
                 InlineKeyboardButton("✨ Buat Jadwal Assurance", callback_data="custom:new"),
                 InlineKeyboardButton("📋 Jadwal Assurance", callback_data="menu:list:assurance"),
@@ -335,6 +351,7 @@ def build_assurance_menu_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("⬅️ Kembali ke Menu Awal", callback_data="menu:home")],
         ]
     )
+    return InlineKeyboardMarkup(rows)
 
 
 def build_maintenance_menu_keyboard() -> InlineKeyboardMarkup:
@@ -5777,6 +5794,43 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise
         return
 
+    if data in ("oss:bridge:menu", "oss:bridge:start", "oss:bridge:stop"):
+        if not _is_oss_owner(update):
+            await deny_access(update)
+            return
+        ow: OssIncidentWorker = context.bot_data.setdefault(
+            "oss_worker", OssIncidentWorker(config.schedules_file.parent)
+        )
+        if data == "oss:bridge:start":
+            ow.set_bridge_enabled(True)
+        elif data == "oss:bridge:stop":
+            ow.set_bridge_enabled(False)
+        st_lbl = "🟢 AKTIF" if ow.bridge_enabled else "🔴 NONAKTIF"
+        pc_lbl = "✅ Terhubung (IP Indonesia)" if ow.is_bridge_connected() else "❌ Offline (PC belum menjalankan start_oss_bridge.bat)"
+        txt = (
+            "🖥️ <b>Kontrol OSS Bridge (Khusus Owner)</b>\n\n"
+            f"• Status Bridge: <b>{st_lbl}</b>\n"
+            f"• Koneksi PC Lokal: <b>{pc_lbl}</b>\n\n"
+            "<i>Klik Start/Stop di bawah untuk mengaktifkan atau menjeda fallback OSS Incident pada menu Add WO.</i>"
+        )
+        toggle_btn = (
+            InlineKeyboardButton("🔴 Stop OSS Bridge", callback_data="oss:bridge:stop")
+            if ow.bridge_enabled
+            else InlineKeyboardButton("🟢 Start OSS Bridge", callback_data="oss:bridge:start")
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [toggle_btn, InlineKeyboardButton("🔄 Refresh", callback_data="oss:bridge:menu")],
+                [InlineKeyboardButton("⬅️ Kembali ke Assurance", callback_data="menu:assurance")],
+            ]
+        )
+        try:
+            await query.edit_message_text(txt, parse_mode="HTML", reply_markup=kb)
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                raise
+        return
+
     if data == "menu:assurance":
         if context.user_data is not None:
             context.user_data["active_division"] = "assurance"
@@ -5787,7 +5841,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             f"📅 Jadwal tersimpan (Assurance): <b>{div_count}</b>\n\n"
             "Pilih menu di bawah ini:",
             parse_mode="HTML",
-            reply_markup=build_assurance_menu_keyboard(),
+            reply_markup=build_assurance_menu_keyboard(show_oss_ctrl=_is_oss_owner(update)),
         )
         return
 
