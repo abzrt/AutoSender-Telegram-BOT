@@ -7175,6 +7175,13 @@ def render_checklist_list_view(
             grouped.setdefault(grp, []).append((idx, it))
 
         opts = get_checklist_options(div)
+        short_labels = {
+            "done_progress": "DP",
+            "tech_closed": "TC",
+            "scc": "SCC",
+            "ading": "Adg",
+            "valins": "Val",
+        }
         sf_suffix = f":{sf}" if div == "assurance" else ""
         for grp_name, grp_items in grouped.items():
             lines.append(f"<b>═══ {html.escape(grp_name)} ({len(grp_items)}) ═══</b>")
@@ -7190,31 +7197,27 @@ def render_checklist_list_view(
                 extra = f" | {cust}" if cust and cust.upper() != oid.upper() else ""
                 dp_ok = bool(it.get("done_progress"))
                 off_icon = "❌" if dp_ok else "⬜"
-                flags = " | ".join(
-                    f"{'✅' if it.get(k) else off_icon} {lbl}" for k, lbl in opts
-                )
-                prefix = "✅ " if dp_ok else ""
-                lines.append(f"  {prefix}<b>{idx + 1}. {html.escape(oid)}</b>{html.escape(extra)}\n     {flags}")
-                all_done = all(bool(it.get(k)) for k, _ in opts)
+                flags_mini = "".join("✅" if it.get(k) else off_icon for k, _ in opts)
+                lines.append(f"  <b>{idx + 1}. {html.escape(oid)}</b>{html.escape(extra)}  {flags_mini}")
                 real_idx = int(it.get("_store_idx", idx))
+                short_oid = oid[-5:] if (oid.upper().startswith("INC") and len(oid) > 6) else oid[:8]
                 buttons.append(
                     [
                         InlineKeyboardButton(
-                            f"{idx + 1}. {oid[:22]} {'✅' if all_done else ('⚡' if dp_ok else '🚀')}",
+                            f"{idx + 1}. {short_oid}",
                             callback_data=f"chk:ltog:{div}:{page}:{real_idx}:all{sf_suffix}",
-                        )
+                        ),
+                        *[
+                            InlineKeyboardButton(
+                                f"{'✅' if it.get(k) else ('⬜' if k == 'done_progress' else off_icon)} {short_labels.get(k, lbl)}",
+                                callback_data=f"chk:ltog:{div}:{page}:{real_idx}:{k}{sf_suffix}",
+                            )
+                            for k, lbl in opts
+                        ],
                     ]
                 )
-                buttons.append(
-                    [
-                        InlineKeyboardButton(
-                            f"{'✅' if it.get(k) else ('⬜' if k == 'done_progress' else off_icon)} {lbl}",
-                            callback_data=f"chk:ltog:{div}:{page}:{real_idx}:{k}{sf_suffix}",
-                        )
-                        for k, lbl in opts
-                    ]
-                )
-        lines.append("\n<i>Klik langsung tombol ceklist di bawah (tanpa buka menu baru):</i>")
+        legend = ", ".join(f"{short_labels.get(k, lbl)}={lbl}" for k, lbl in opts)
+        lines.append(f"\n<i>{html.escape(legend)} • Klik nomor untuk centang semua</i>")
 
     nav_row: list[InlineKeyboardButton] = []
     nav_suffix = f":{sf}" if div == "assurance" else ""
