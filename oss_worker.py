@@ -311,7 +311,7 @@ class OssIncidentWorker:
                     current_owner = (await owner_inp.input_value() if await owner_inp.count() else "").strip()
                     took_ownership = False
                     if current_owner.upper() != oss_user.upper():
-                        take_btn = page.locator("#takeOwnerShip")
+                        take_btn = page.locator("button#takeOwnerShip").first
                         if not await take_btn.count():
                             raise RuntimeError(
                                 f"Tombol Take Ownership tidak tersedia untuk {clean_inc} (kemungkinan tiket sudah CLOSED atau di luar owner group)."
