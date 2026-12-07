@@ -1208,6 +1208,94 @@ def test_render_ops_addwo_view_matches_modal() -> None:
     assert any("Re-push / Pilih Teknisi" in l for l in labels)
 
 
+def test_oss_fallback_only_triggers_in_add_wo_mode(tmp_path, monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from bot import _spawn_ops_search_task
+    from config import BotConfig
+    from oss_worker import OssIncidentWorker
+
+    async def _run() -> None:
+        # 1. submit_otp
+        ow = OssIncidentWorker(tmp_path)
+        assert ow.submit_otp("12345") is False
+        loop = asyncio.get_running_loop()
+        ow._otp_future = loop.create_future()
+        assert ow.submit_otp("654 321") is True
+        assert ow._otp_future.result() == "654321"
+
+        # 2. add_wo_mode=True + INC gagal -> panggil oss_worker -> retry add_wo_lookup sukses
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(_delay=0):
+            await orig_sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+        calls = {"lu": 0, "oss": 0}
+
+        class FakeOpsWorker:
+            async def add_wo_lookup(self, q, notify_cb=None, *, allowed_stos=None):
+                calls["lu"] += 1
+                if calls["lu"] == 1:
+                    raise RuntimeError("Add WO 'INC55700046': INC tidak ditemukan")
+                return {
+                    "query": q,
+                    "order": {"external_id": q, "_ops_kind": "asr", "work_zone": "NNK"},
+                    "sto": "NNK",
+                    "technicians": [{"value": "16983839", "label": "ARIFIN - 16983839 [NNK]"}],
+                    "add_wo_meta": {
+                        "kind": "assurance",
+                        "inc": q,
+                        "status": "BACKEND",
+                        "reported_date": "2026-12-07 08:31",
+                        "booking_id": None,
+                        "current_chief": "",
+                        "description": "TEST DESC",
+                        "already_assigned": False,
+                        "found": True,
+                    },
+                }
+
+            async def search_order(self, q, notify_cb=None, *, allowed_stos=None):
+                raise RuntimeError("not found")
+
+        class FakeOssWorker:
+            async def create_wo_for_incident(self, inc, notify_otp_cb=None, status_cb=None):
+                calls["oss"] += 1
+                return {"ok": True, "inc": inc, "message": "WO created"}
+
+        cfg = BotConfig(bot_token="dummy", admin_ids={1}, schedules_file=tmp_path / "schedules.json")
+        status_msg = SimpleNamespace(edit_text=AsyncMock())
+        ctx = SimpleNamespace(
+            bot_data={"config": cfg, "ops_worker": FakeOpsWorker(), "oss_worker": FakeOssWorker()},
+            bot=SimpleNamespace(send_message=AsyncMock()),
+        )
+
+        _spawn_ops_search_task(ctx, 1, status_msg, "INC55700046", origin="assur", add_wo_mode=True)
+        await asyncio.sleep(0)
+        for _ in range(10):
+            if status_msg.edit_text.await_count >= 3:
+                break
+            await asyncio.sleep(0)
+        assert calls["oss"] == 1
+        assert calls["lu"] == 2
+        last_text = status_msg.edit_text.await_args_list[-1].args[0]
+        assert "Add WO — <code>INC55700046</code>" in last_text
+
+        # 3. add_wo_mode=False (Assign biasa) TIDAK memanggil oss_worker
+        calls["oss"] = 0
+        status_msg2 = SimpleNamespace(edit_text=AsyncMock())
+        _spawn_ops_search_task(ctx, 1, status_msg2, "INC55700046", origin="assur", add_wo_mode=False)
+        for _ in range(10):
+            if status_msg2.edit_text.await_count >= 1:
+                break
+            await asyncio.sleep(0)
+        assert calls["oss"] == 0
+
+    asyncio.run(_run())
+
+
+
 
 
 

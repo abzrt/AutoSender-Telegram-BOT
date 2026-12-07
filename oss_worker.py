@@ -1,0 +1,247 @@
+"""Worker otomatisasi OSS Incident (https://oss-incident.telkom.co.id/) berbasis Playwright Chromium.
+
+Digunakan khusus sebagai fallback pada menu '➕ Add WO (Lensa Ops)' untuk tiket Assurance (INC)
+ketika INC belum ditemukan di ops.tacc.id / Lensa Core:
+1. Login SSO (insera-sso.telkom.co.id) dengan OSS_USER, OSS_PASS & OTP Google Authenticator (OSS_TOTP_SECRET / /otposs).
+2. Cari INC via #findIncidentGlobal -> buka detail incident.
+3. Klik #takeOwnerShip (Take Ownership) bila belum dimiliki user OSS.
+4. Klik tombol '+' pada Atribut Workorder (a.grid-action-add[onclick*="createWOHandler"]).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from ops_worker import generate_totp_code
+
+logger = logging.getLogger("telegram-autosender.oss")
+
+OSS_BASE_URL = "https://oss-incident.telkom.co.id"
+OSS_SSO_LOGIN_URL = (
+    f"{OSS_BASE_URL}/jw/web/json/plugin/org.joget.marketplace.JwtSsoDirectoryManager/service?login=1"
+)
+OSS_WELCOME_URL = f"{OSS_BASE_URL}/jw/web/userview/ticketIncidentService/ticketIncidentService/_/welcome"
+
+
+class OssIncidentWorker:
+    """Persistent Playwright worker untuk fallback Take Ownership + Create WO di OSS Incident."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self.state_file = state_dir / "oss_storage_state.json"
+        self._locks: dict[int, asyncio.Lock] = {}
+        self._otp_future: asyncio.Future[str] | None = None
+        self.waiting_for_otp: bool = False
+
+    def _get_lock(self) -> asyncio.Lock:
+        lid = id(asyncio.get_running_loop())
+        lock = self._locks.get(lid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[lid] = lock
+        return lock
+
+    def _credentials(self) -> tuple[str, str, str]:
+        user = os.getenv("OSS_USER", "").strip()
+        pwd = os.getenv("OSS_PASS", "").strip()
+        totp_secret = os.getenv("OSS_TOTP_SECRET", "").strip()
+        if not user or not pwd:
+            raise RuntimeError("Kredensial OSS Incident belum diatur (set OSS_USER dan OSS_PASS).")
+        return user, pwd, totp_secret
+
+    def submit_otp(self, code: str) -> bool:
+        """Terima kode OTP 6 digit Google Authenticator dari perintah /otposs Telegram."""
+        clean = re.sub(r"\D+", "", code or "")
+        if len(clean) < 6:
+            return False
+        if self._otp_future and not self._otp_future.done():
+            self._otp_future.set_result(clean[:6])
+            return True
+        return False
+
+    async def _dismiss_vex_if_any(self, page: Any) -> str:
+        """Baca pesan dialog vex.dialog (jika ada) lalu tutup agar tidak menghalangi interaksi berikutnya."""
+        try:
+            msg_loc = page.locator(".vex-dialog-message").first
+            if await msg_loc.count() and await msg_loc.is_visible():
+                txt = (await msg_loc.inner_text() or "").strip()
+                ok_btn = page.locator(".vex-dialog-button-primary, .vex-close").first
+                if await ok_btn.count():
+                    await ok_btn.click()
+                    await page.wait_for_timeout(400)
+                return txt
+        except Exception:
+            pass
+        return ""
+
+    async def _ensure_logged_in(
+        self,
+        page: Any,
+        ctx: Any,
+        notify_otp_cb: Callable[[str], Awaitable[None]] | None,
+    ) -> str:
+        """Pastikan sesi Playwright sudah login di oss-incident.telkom.co.id; return OSS username."""
+        user, pwd, totp_secret = self._credentials()
+
+        await page.goto(OSS_WELCOME_URL, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(1500)
+        if "oss-incident.telkom.co.id" in page.url and "/login" not in page.url and await page.locator("#findIncidentGlobal").count():
+            return user
+
+        await page.goto(OSS_SSO_LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(1500)
+
+        if "oss-incident.telkom.co.id" in page.url and "/login" not in page.url and await page.locator("#findIncidentGlobal").count():
+            await ctx.storage_state(path=str(self.state_file))
+            return user
+
+        if await page.locator("#fake-username").count():
+            await page.fill("#fake-username", user)
+            await page.locator("#fake-username").dispatch_event("change")
+            await page.fill("#fake-password", pwd)
+            await page.locator("#fake-password").dispatch_event("change")
+            if await page.locator("#acceptTerms").count():
+                await page.check("#acceptTerms")
+            await page.click("#fake-login")
+            await page.wait_for_selector("#jqueryDialogFrame", timeout=20000)
+            await page.wait_for_timeout(1200)
+
+        otp_frame = page.frame(name="jqueryDialogFrame")
+        if otp_frame is not None:
+            otp_code = generate_totp_code(totp_secret) if totp_secret else ""
+            if not otp_code:
+                loop = asyncio.get_running_loop()
+                self._otp_future = loop.create_future()
+                self.waiting_for_otp = True
+                try:
+                    if notify_otp_cb:
+                        await notify_otp_cb(
+                            "🔐 <b>OSS Incident (insera-sso.telkom.co.id) Membutuhkan Kode OTP!</b>\n\n"
+                            "Buka <b>Google Authenticator → insera-sso.telkom.co.id</b>, lalu kirim:\n"
+                            "<code>/otposs 123456</code>\n\n"
+                            "<i>(Batas waktu 3 menit.)</i>"
+                        )
+                    otp_code = await asyncio.wait_for(self._otp_future, timeout=180)
+                finally:
+                    self.waiting_for_otp = False
+                    self._otp_future = None
+
+            pin_inp = otp_frame.locator("#pin, input[name='pin'], input[type='text']").first
+            await pin_inp.fill(otp_code)
+            sub_btn = otp_frame.locator("input[type='submit'], button[type='submit']").first
+            await sub_btn.click()
+            await page.wait_for_url("**/oss-incident.telkom.co.id/**", timeout=30000)
+            await page.wait_for_timeout(2000)
+
+        if "oss-incident.telkom.co.id" not in page.url or "/login" in page.url:
+            raise RuntimeError("Login SSO / OTP OSS Incident gagal. Periksa OSS_USER, OSS_PASS, atau OSS_TOTP_SECRET.")
+
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        await ctx.storage_state(path=str(self.state_file))
+        logger.info("[OSS] Login OSS Incident berhasil (user=%s).", user)
+        return user
+
+    async def create_wo_for_incident(
+        self,
+        inc_number: str,
+        notify_otp_cb: Callable[[str], Awaitable[None]] | None = None,
+        status_cb: Callable[[str], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """Buka INC di OSS Incident -> Take Ownership -> klik '+' Atribut Workorder."""
+        clean_inc = (inc_number or "").strip().upper()
+        if not clean_inc.startswith("INC"):
+            raise ValueError("Nomor tiket harus berawalan INC.")
+
+        from playwright.async_api import async_playwright
+
+        async with self._get_lock():
+            launch_kwargs: dict[str, Any] = {
+                "headless": True,
+                "args": ["--no-sandbox", "--disable-dev-shm-usage"],
+            }
+            custom_exe = os.getenv("OSS_CHROME_PATH", "").strip()
+            if custom_exe and Path(custom_exe).exists():
+                launch_kwargs["executable_path"] = custom_exe
+
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(**launch_kwargs)
+                try:
+                    ctx_kwargs: dict[str, Any] = {"viewport": {"width": 1366, "height": 900}}
+                    if self.state_file.exists():
+                        ctx_kwargs["storage_state"] = str(self.state_file)
+                    ctx = await browser.new_context(**ctx_kwargs)
+                    page = await ctx.new_page()
+
+                    if status_cb:
+                        await status_cb(f"🔐 Login ke OSS Incident untuk <code>{clean_inc}</code>...")
+                    oss_user = await self._ensure_logged_in(page, ctx, notify_otp_cb)
+
+                    if status_cb:
+                        await status_cb(f"🔎 Mencari <code>{clean_inc}</code> di Find Incident OSS...")
+                    find_inp = page.locator("#findIncidentGlobal")
+                    await find_inp.wait_for(state="visible", timeout=15000)
+                    await find_inp.fill(clean_inc)
+                    await find_inp.press("Enter")
+                    await page.wait_for_timeout(4000)
+
+                    if "viewFindIncedent" not in page.url and "id=" not in page.url:
+                        inc_link = page.locator(f"a:has-text('{clean_inc}')").first
+                        if await inc_link.count():
+                            await inc_link.click()
+                            await page.wait_for_timeout(4000)
+
+                    if "viewFindIncedent" not in page.url and "id=" not in page.url:
+                        alert_txt = await self._dismiss_vex_if_any(page)
+                        raise RuntimeError(alert_txt or f"Tiket {clean_inc} tidak ditemukan di OSS Incident.")
+
+                    # Step 2: Take Ownership jika belum dimiliki user ini
+                    owner_inp = page.locator("#child_id_1_ticketUserInformationAfterRunCrud_owner")
+                    current_owner = (await owner_inp.input_value() if await owner_inp.count() else "").strip()
+                    took_ownership = False
+                    if current_owner.upper() != oss_user.upper():
+                        take_btn = page.locator("#takeOwnerShip")
+                        if not await take_btn.count():
+                            raise RuntimeError(
+                                f"Tombol Take Ownership tidak tersedia untuk {clean_inc} (kemungkinan tiket sudah CLOSED atau di luar owner group)."
+                            )
+                        if status_cb:
+                            await status_cb(f"🙋 Menjalankan <b>Take Ownership</b> untuk <code>{clean_inc}</code>...")
+                        await take_btn.click()
+                        await page.wait_for_timeout(3500)
+                        alert_take = await self._dismiss_vex_if_any(page)
+                        current_owner = (await owner_inp.input_value() if await owner_inp.count() else "").strip()
+                        if not current_owner and alert_take:
+                            raise RuntimeError(f"Take Ownership gagal: {alert_take}")
+                        took_ownership = True
+
+                    # Step 3: Klik tombol '+' pada Atribut Workorder (createWOHandler)
+                    add_wo_btn = page.locator('a.grid-action-add[onclick*="createWOHandler"]').first
+                    if not await add_wo_btn.count():
+                        raise RuntimeError(f"Tombol '+' Atribut Workorder tidak ditemukan untuk {clean_inc}.")
+
+                    if status_cb:
+                        await status_cb(f"➕ Menekan tombol <b>+</b> Atribut Workorder untuk <code>{clean_inc}</code>...")
+                    await add_wo_btn.scroll_into_view_if_needed()
+                    await add_wo_btn.click()
+                    await page.wait_for_timeout(5000)
+
+                    wo_alert = await self._dismiss_vex_if_any(page)
+                    await ctx.storage_state(path=str(self.state_file))
+
+                    already_active = "active status" in wo_alert.lower()
+                    if wo_alert and not already_active:
+                        raise RuntimeError(f"Create WO OSS gagal: {wo_alert}")
+
+                    return {
+                        "ok": True,
+                        "inc": clean_inc,
+                        "took_ownership": took_ownership,
+                        "already_active_wo": already_active,
+                        "message": wo_alert or "Workorder berhasil ditambahkan di OSS Incident.",
+                    }
+                finally:
+                    await browser.close()

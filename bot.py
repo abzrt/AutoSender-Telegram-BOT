@@ -79,6 +79,7 @@ from config import (
 )
 from lensa_worker import LensaOntWorker, format_ont_report_html, normalize_internet_number
 from ops_worker import OpsAssignWorker, format_ops_order_summary_html
+from oss_worker import OssIncidentWorker
 from otp_forwarder import AutoOtpForwarder, TechOtpLoginManager, load_otp_config, load_tech_otp_sessions, save_otp_config
 from provi_rekap import fetch_and_build_provi_rekap
 from wfm_worker import WfmFlowWorker, build_flow_summary_caption, unmask_caption_with_flow_data
@@ -8632,6 +8633,56 @@ def _spawn_ops_search_task(
                         pass
                     resolved_wo = await wfm_worker.resolve_wonum(query_text, _notify_otp)
                     res = await worker.search_order(resolved_wo, _notify_otp, allowed_stos=AVAILABLE_STOS)
+                elif add_wo_mode and query_text.upper().startswith("INC"):
+                    oss_worker: OssIncidentWorker = context.bot_data.setdefault(
+                        "oss_worker", OssIncidentWorker(config.schedules_file.parent)
+                    )
+
+                    async def _oss_status(msg_html: str) -> None:
+                        try:
+                            await status_msg.edit_text(msg_html, parse_mode="HTML")
+                        except TelegramError:
+                            pass
+
+                    await _oss_status(
+                        f"🔄 <code>{html.escape(query_text)}</code> belum ditemukan di Lensa Ops.\n"
+                        "Membuka OSS Incident (Take Ownership + Atribut Workorder <b>+</b>)..."
+                    )
+                    oss_res = await oss_worker.create_wo_for_incident(
+                        query_text,
+                        notify_otp_cb=_notify_otp,
+                        status_cb=_oss_status,
+                    )
+                    res = None
+                    last_lu_exc: Exception | None = None
+                    for attempt in range(2):
+                        await _oss_status(
+                            f"✅ WO dibuat di OSS Incident. Mengecek ulang di Lensa Ops ({attempt + 1}/2)..."
+                        )
+                        await asyncio.sleep(4)
+                        try:
+                            res = await worker.add_wo_lookup(query_text, _notify_otp, allowed_stos=AVAILABLE_STOS)
+                            break
+                        except Exception as lu_exc:
+                            last_lu_exc = lu_exc
+                    if res is None:
+                        back_cb = "menu:home" if is_tech_only else "menu:assurance"
+                        await status_msg.edit_text(
+                            f"✅ <b>Workorder berhasil diproses di OSS Incident</b> (<code>{html.escape(query_text)}</code>)\n"
+                            f"• Info OSS: <code>{html.escape(str(oss_res.get('message') or 'OK'))}</code>\n"
+                            f"• Status TACC: <code>{html.escape(str(last_lu_exc or 'Menunggu sinkronisasi'))}</code>\n\n"
+                            "<i>Tunggu beberapa detik lalu klik tombol ➕ Add WO di bawah untuk cek ulang.</i>",
+                            parse_mode="HTML",
+                            reply_markup=InlineKeyboardMarkup(
+                                [
+                                    [
+                                        InlineKeyboardButton("➕ Add WO", callback_data="ops:addwo:assur"),
+                                        InlineKeyboardButton("⬅️ Kembali", callback_data=back_cb),
+                                    ]
+                                ]
+                            ),
+                        )
+                        return
                 else:
                     raise first_exc
             order_sto = str(res["sto"] or "").strip().upper()
@@ -9840,6 +9891,25 @@ async def cmd_otpops(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_html("ℹ️ Saat ini tidak ada sesi Lensa Ops yang sedang menunggu OTP.")
 
 
+async def cmd_otposs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Masukkan 6 digit kode OTP Google Authenticator untuk OSS Incident (insera-sso.telkom.co.id)."""
+    if not update.message:
+        return
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return
+    oss_worker: OssIncidentWorker | None = context.bot_data.get("oss_worker")
+    code = " ".join(context.args or []).strip()
+    if not code:
+        await update.message.reply_html("Gunakan format: <code>/otposs 123456</code> (6 digit dari Google Authenticator OSS Incident)")
+        return
+    if oss_worker and oss_worker.submit_otp(code):
+        await update.message.reply_html("✅ Kode OTP OSS Incident diterima! Melanjutkan verifikasi...")
+    else:
+        await update.message.reply_html("ℹ️ Saat ini tidak ada sesi OSS Incident yang sedang menunggu OTP.")
+
+
 async def cmd_sto(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Buka menu Filter STO (NNK, SNY, MLN, TPE)."""
     if not update.message:
@@ -10375,6 +10445,7 @@ def main() -> None:
     application.add_handler(CommandHandler("reload", cmd_reload))
     application.add_handler(CommandHandler("otp", cmd_otp))
     application.add_handler(CommandHandler("otpops", cmd_otpops))
+    application.add_handler(CommandHandler("otposs", cmd_otposs))
     application.add_handler(CommandHandler("listpsb", cmd_listpsb))
     application.add_handler(CommandHandler("rekappsb", cmd_rekappsb))
     application.add_handler(CommandHandler("listclosing", cmd_listclosing))
