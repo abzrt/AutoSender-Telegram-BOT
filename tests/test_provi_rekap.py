@@ -270,3 +270,59 @@ Port: 3
     assert ws.cell(row=3, column=16).value == "T2X0I7XF81NX"  # QR PELANGGAN
     assert ws.cell(row=3, column=17).value == "T2X0I7XF81NX"  # QR ODP
 
+
+def test_valins_id_with_pipe_odp_and_mention_in_tech() -> None:
+    """Pastikan format 'Valins ID: 36432873 | ODP-NNK-FF/052' dan '@username' di baris Teknisi tetap cocok ke QR ODP & Dropcore."""
+    tz = ZoneInfo("Asia/Makassar")
+    t1 = datetime(2026, 11, 2, 13, 27, tzinfo=tz)
+    t2 = datetime(2026, 11, 2, 13, 33, tzinfo=tz)
+    t3 = datetime(2026, 11, 2, 13, 26, tzinfo=tz)
+
+    sonic_txt = """DGPS261101144654591268761-AOi4261101024654920746880 | WO067616298
+◾️ Teknisi: MUHAMMAD RIZQI (16040678) @Modaryadekyaa 
+◾️ Nama Pelanggan: Sulastri nur andini
+◾️ Id Pelanggan : 161502308210
+======
+PAMASUKA/KALIMANTAN/DISTRICT TARAKAN/STO NUNUKAN (NNK)/GPON  GPON01-D6-NNK-4  172.20.163.5  AN5116-06B  5  8  HG260  HWTC296d3abb      HWTC  HG8145V5
+
+Valins ID: 36432873 | ODP-NNK-FF/052"""
+
+    pt1_valins_txt = """Valins ID: 36432873
+Time: 2026-11-02 11:04:21
+Summary ODP: ODP-NNK-FF/052
+Panel: PANEL01
+IP OLT: 172.20.163.5
+Slot: 5
+Port: 8
+
+QR-Code ODP
+T2X0F2HYDLAM
+QR-Code Dropcore
+1. T2X0F2HYDLAM
+2.
+
+ODP Power Checking:
+ONU SN: 48575443296D3ABB"""
+
+    pt1 = parse_pt_satu_message(sonic_txt, t1)
+    assert pt1 is not None
+    assert pt1["nik"] == "16040678"
+    assert pt1["nama_teknisi"] == "MUHAMMAD RIZQI"
+    assert pt1["_valins_id"] == "36432873"
+    assert pt1["_odp"] == "ODP-NNK-FF/052"
+
+    sonic = parse_sonic_valins_message(sonic_txt, t2)
+    assert sonic is not None
+    assert sonic["valins_id"] == "36432873"
+    assert sonic["odp"] == "ODP-NNK-FF/052"
+    assert sonic["onu_sn"] == "HWTC296D3ABB"
+
+    valins_full = parse_sonic_valins_message(pt1_valins_txt, t3)
+    assert valins_full is not None
+
+    merged = merge_pt1_and_sonic([pt1], [sonic, valins_full])
+    assert len(merged) == 1
+    assert merged[0]["qr_odp"] == "T2X0F2HYDLAM"
+    assert merged[0]["qr_pelanggan"] == "T2X0F2HYDLAM"
+
+

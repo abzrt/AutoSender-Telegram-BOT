@@ -166,7 +166,7 @@ def parse_pt_satu_message(
     tech_raw = _field(r"Teknisi\s*:\s*([^\r\n]+)")
     nama_teknisi = tech_raw
     nik = ""
-    tm = re.match(r"^(.*?)\s*\((\d{4,})\)\s*$", tech_raw)
+    tm = re.match(r"^(.*?)\s*\((\d{4,})\)", tech_raw)
     if tm:
         nama_teknisi = tm.group(1).strip()
         nik = tm.group(2).strip()
@@ -176,6 +176,10 @@ def parse_pt_satu_message(
     nama_cust = _field(r"Nama\s+(?:Pelanggan|Costumer|Customer)\s*:\s*([^\r\n]+)")
     no_inet = _clean_dash(_field(r"(?:Id\s+Pelanggan|No\.?\s*Internet|Internet)\s*:\s*([^\r\n]+)"))
     odp = _clean_dash(_field(r"(?:Summary\s+)?ODP\s*:\s*([^\r\n]+)")).upper()
+    if not odp:
+        odp_m = re.search(r"\b(ODP-[A-Z0-9]+-[A-Z0-9]+/\d+)\b", raw, re.IGNORECASE)
+        if odp_m:
+            odp = odp_m.group(1).upper()
     paket = _clean_dash(_field(r"(?:Package|Paket)\s*:\s*([^\r\n]+)"))
     alamat_m = re.search(
         r"Alamat(?:\s+Instalasi)?\s*:\s*([\s\S]*?)(?=\r?\n\s*(?:[◾▪•👉🗓📆📍📝🕵]|No\.?\s*HP|CP|Contact|Booking|Koordinat|Catatan|Assigned|\r?\n)|\Z)",
@@ -195,7 +199,9 @@ def parse_pt_satu_message(
         )
         if sn_line_m:
             onu_sn_pt1 = sn_line_m.group(1).strip().upper()
-    valins_id_pt1 = _clean_dash(_field(r"Valins\s+ID\s*:\s*([^\r\n]+)"))
+    valins_raw_pt1 = _clean_dash(_field(r"Valins\s+ID\s*:\s*([^\r\n]+)"))
+    vid_m_pt1 = re.search(r"\b(\d{5,})\b", valins_raw_pt1)
+    valins_id_pt1 = vid_m_pt1.group(1) if vid_m_pt1 else valins_raw_pt1.split("|")[0].strip()
     ip_olt_pt1 = _clean_dash(_field(r"IP\s+OLT\s*:\s*([^\r\n]+)"))
     slot_pt1 = _clean_dash(_field(r"Slot\s*:\s*([^\r\n]+)"))
     port_pt1 = _clean_dash(_field(r"Port\s*:\s*([^\r\n]+)"))
@@ -255,18 +261,28 @@ def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dic
         m = re.search(pattern, raw, re.IGNORECASE | re.MULTILINE)
         return m.group(1).strip() if m else ""
 
-    valins_id = _field(r"Valins\s+ID\s*:\s*([^\r\n]+)")
+    valins_raw = _clean_dash(_field(r"Valins\s+ID\s*:\s*([^\r\n]+)"))
+    vid_m = re.search(r"\b(\d{5,})\b", valins_raw)
+    valins_id = vid_m.group(1) if vid_m else valins_raw.split("|")[0].strip()
     odp = _clean_dash(_field(r"(?:Summary\s+)?ODP\s*:\s*([^\r\n]+)")).upper()
+    if not odp:
+        odp_m = re.search(r"\b(ODP-[A-Z0-9]+-[A-Z0-9]+/\d+)\b", raw, re.IGNORECASE)
+        if odp_m:
+            odp = odp_m.group(1).upper()
     time_str = _clean_dash(_field(r"Time\s*:\s*([^\r\n]+)"))
     onu_sn = _clean_dash(_field(r"ONU\s+SN\s*:\s*([^\r\n]+)")).upper()
     if not onu_sn:
         sn_line_m = re.search(
             r"^\s*([0-9A-F]{16}|(?:ZTEG|HWTC|FHTT|ALCL|GPON)[A-Z0-9]{8,14})\s*$",
             raw,
-            re.MULTILINE,
+            re.MULTILINE | re.IGNORECASE,
         )
         if sn_line_m:
             onu_sn = sn_line_m.group(1).strip().upper()
+    if not onu_sn:
+        sn_inline_m = re.search(r"\b((?:ZTEG|HWTC|FHTT|ALCL)[A-Z0-9]{8,14})\b", raw, re.IGNORECASE)
+        if sn_inline_m:
+            onu_sn = sn_inline_m.group(1).strip().upper()
     wonum_m = re.search(r"\b(WO\d{5,})\b", raw, re.IGNORECASE)
     wonum = wonum_m.group(1).upper() if wonum_m else ""
     order_m = re.search(r"\b(AO[A-Za-z0-9]{6,}|SC\d{6,}|MO\d{6,})\b", raw)
@@ -790,9 +806,9 @@ async def fetch_and_build_provi_rekap(
             ent = await client.get_entity(chat_id)
             title = str(getattr(ent, "title", "") or chat_id)
             # Mulai tepat dari end_dt (offset_date) agar tidak terpotong pesan bulan baru.
-            # Perluas jendela +5 hari untuk menangkap teks Valins APK (QR-Code ODP & Dropcore) yang dikirim beda hari,
+            # Perluas jendela [-3 hari, +5 hari] untuk menangkap teks Valins APK (QR-Code ODP & Dropcore) yang dikirim beda hari,
             # sementara order TASK ASSIGNED di TEAM PT 1 tetap dibatasi ketat pada [start_dt, end_dt).
-            fetch_start = start_dt if is_pt1 else (start_dt - timedelta(days=3))
+            fetch_start = start_dt - timedelta(days=3)
             fetch_end = end_dt + timedelta(days=5)
             key_scan = "pt1" if is_pt1 else "sonic"
             async for msg in client.iter_messages(chat_id, offset_date=fetch_end, limit=25000):
@@ -816,7 +832,7 @@ async def fetch_and_build_provi_rekap(
                         parsed_v = parse_sonic_valins_message(txt, local_dt)
                         if parsed_v:
                             sonic_rows.append(parsed_v)
-                    if local_dt >= end_dt:
+                    if local_dt < start_dt or local_dt >= end_dt:
                         continue
                     s_id = getattr(msg, "sender_id", None)
                     s_name = ""
