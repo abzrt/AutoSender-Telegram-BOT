@@ -81,7 +81,7 @@ from lensa_worker import LensaOntWorker, format_ont_report_html, normalize_inter
 from ops_worker import OpsAssignWorker, format_ops_order_summary_html
 from oss_worker import OssIncidentWorker
 from otp_forwarder import AutoOtpForwarder, TechOtpLoginManager, load_otp_config, load_tech_otp_sessions, save_otp_config
-from provi_rekap import fetch_and_build_provi_rekap
+from provi_rekap import fetch_and_build_provi_rekap, parse_custom_rekap_range
 from wfm_worker import WfmFlowWorker, build_flow_summary_caption, unmask_caption_with_flow_data
 
 logging.basicConfig(
@@ -126,7 +126,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     OTP_LINK_PHONE,
     OTP_LINK_CODE,
     OTP_LINK_2FA,
-) = range(33)
+    PROVI_REKAP_ASK_RANGE,
+) = range(34)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -5332,6 +5333,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     ],
                     [
                         InlineKeyboardButton("📆 Bulan Lalu", callback_data="prov:rekap_xlsx:prev_month"),
+                        InlineKeyboardButton("📅 Filter Tanggal (Custom)", callback_data="prov:rekap_xlsx:custom"),
                     ],
                     [
                         InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
@@ -7635,17 +7637,71 @@ def _spawn_provi_rekap_task(
     asyncio.create_task(_run())
 
 
+async def provi_rekap_custom_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Mulai input rentang tanggal/bulan/tahun kustom untuk Rekap PSB Provisioning."""
+    query = update.callback_query
+    if not query:
+        return ConversationHandler.END
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+    await query.answer()
+    await query.edit_message_text(
+        "<b>📅 Filter Rentang Tanggal — Rekap PSB Provisioning</b>\n\n"
+        "Ketik rentang tanggal (lengkap dengan <b>tanggal, bulan, dan tahun</b>):\n"
+        "• Rentang tanggal: <code>01/11/2026 - 15/11/2026</code>\n"
+        "• Satu tanggal: <code>05/11/2026</code>\n"
+        "• Satu bulan penuh: <code>11/2026</code> atau <code>2026-11</code>",
+        parse_mode="HTML",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return PROVI_REKAP_ASK_RANGE
+
+
+async def provi_rekap_custom_receive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text or not update.effective_chat:
+        return PROVI_REKAP_ASK_RANGE
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+    try:
+        range_mode = parse_custom_rekap_range(update.message.text)
+    except ValueError as exc:
+        await update.message.reply_html(
+            f"⚠️ {html.escape(str(exc))}\n\n"
+            "Contoh yang valid:\n"
+            "• <code>01/11/2026 - 15/11/2026</code>\n"
+            "• <code>05/11/2026</code>\n"
+            "• <code>11/2026</code>",
+            reply_markup=build_cancel_keyboard(),
+        )
+        return PROVI_REKAP_ASK_RANGE
+
+    status_msg = await update.message.reply_html(
+        f"⏳ <b>Mengambil data periode <code>{html.escape(range_mode)}</code> dari grup TEAM PT 1 NUNUKAN &amp; SONIC PT.1 NUNUKAN...</b>\n"
+        "Mohon tunggu sebentar, file Excel sedang dibuat."
+    )
+    _spawn_provi_rekap_task(context, update.effective_chat.id, status_msg, range_mode)
+    return ConversationHandler.END
+
+
 async def cmd_rekappsb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Buat & kirim rekap Provisioning (.xlsx) dari grup PT SATU & SONIC: /rekappsb [today|yesterday|7d|month]."""
+    """Buat & kirim rekap Provisioning (.xlsx) dari grup PT SATU & SONIC: /rekappsb [today|yesterday|7d|month|01/11/2026-15/11/2026]."""
     if not update.message or not update.effective_chat:
         return
     config: BotConfig = context.bot_data["config"]
     if not is_admin(update, config, context.bot_data):
         await deny_access(update)
         return
-    arg = (context.args[0].strip().lower() if context.args else "today")
+    raw_arg = " ".join(context.args or []).strip()
+    arg = raw_arg.lower() if raw_arg else "today"
     if arg not in ("today", "yesterday", "7d", "month", "prev_month") and not re.fullmatch(r"\d{4}-\d{2}", arg):
-        arg = "today"
+        try:
+            arg = parse_custom_rekap_range(raw_arg)
+        except ValueError:
+            arg = "today"
     status_msg = await update.message.reply_html(
         "⏳ <b>Mengambil data dari grup TEAM PT 1 NUNUKAN &amp; SONIC PT.1 NUNUKAN...</b>\n"
         "Mohon tunggu sebentar, file Excel sedang dibuat."
@@ -10357,6 +10413,7 @@ def main() -> None:
             CommandHandler(["cek", "status"], cmd_cek),
             CommandHandler(["wo", "ao", "sc"], cmd_wo),
             CallbackQueryHandler(chk_add_start, pattern=r"^chk:add:(provisioning|assurance|maintenance)$"),
+            CallbackQueryHandler(provi_rekap_custom_start, pattern=r"^prov:rekap_xlsx:custom$"),
             CallbackQueryHandler(tech_add_start, pattern=r"^tech:add$"),
             CallbackQueryHandler(tech_otp_link_start, pattern=r"^tech:otplink$"),
             CallbackQueryHandler(tech_reg_start, pattern=r"^techreg:start$"),
@@ -10468,6 +10525,9 @@ def main() -> None:
             ],
             CHK_ASK_ORDER: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, chk_receive_order),
+            ],
+            PROVI_REKAP_ASK_RANGE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, provi_rekap_custom_receive),
             ],
             TECH_ADD_INPUT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, tech_add_save),

@@ -768,6 +768,44 @@ def _match_dialog_id(
     return None
 
 
+def parse_custom_rekap_range(raw: str) -> str:
+    """Parse input rentang tanggal/bulan user menjadi format range_mode ('YYYY-MM-DD..YYYY-MM-DD' atau 'YYYY-MM')."""
+    txt = str(raw or "").strip()
+    if not txt:
+        raise ValueError("Rentang tanggal tidak boleh kosong.")
+
+    # Format 1 bulan penuh: MM/YYYY, MM-YYYY, atau YYYY-MM
+    m_my = re.fullmatch(r"(\d{1,2})[/-](\d{4})", txt)
+    if m_my:
+        mm, yy = int(m_my.group(1)), int(m_my.group(2))
+        datetime(yy, mm, 1)
+        return f"{yy:04d}-{mm:02d}"
+    m_ym = re.fullmatch(r"(\d{4})[/-](\d{1,2})", txt)
+    if m_ym:
+        yy, mm = int(m_ym.group(1)), int(m_ym.group(2))
+        datetime(yy, mm, 1)
+        return f"{yy:04d}-{mm:02d}"
+
+    # Format tanggal (1 tanggal atau rentang 2 tanggal): DD/MM/YYYY, DD-MM-YYYY, atau YYYY-MM-DD
+    tokens = re.findall(r"\d{4}[/-]\d{1,2}[/-]\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{4}", txt)
+    if not tokens or len(tokens) > 2:
+        raise ValueError(
+            "Format tanggal tidak dikenali. Contoh: 01/11/2026 - 15/11/2026, 05/11/2026, atau 11/2026"
+        )
+
+    def _to_date(tok: str) -> datetime:
+        parts = re.split(r"[/-]", tok)
+        if len(parts[0]) == 4:
+            return datetime(int(parts[0]), int(parts[1]), int(parts[2]))
+        return datetime(int(parts[2]), int(parts[1]), int(parts[0]))
+
+    d1 = _to_date(tokens[0])
+    d2 = _to_date(tokens[1]) if len(tokens) == 2 else d1
+    if d1 > d2:
+        d1, d2 = d2, d1
+    return f"{d1.strftime('%Y-%m-%d')}..{d2.strftime('%Y-%m-%d')}"
+
+
 async def fetch_and_build_provi_rekap(
     state_dir: Path,
     tz: Any,
@@ -800,6 +838,20 @@ async def fetch_and_build_provi_rekap(
         end_dt = now_dt + timedelta(seconds=1)
         period_lbl = f"{MONTH_NAMES_ID.get(now_dt.month, now_dt.strftime('%B'))} {now_dt.year}"
         fn_tag = now_dt.strftime("%Y%m")
+    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2}", str(range_mode or "").strip()):
+        s_str, e_str = str(range_mode).strip().split("..", 1)
+        d_s = datetime.strptime(s_str, "%Y-%m-%d")
+        d_e = datetime.strptime(e_str, "%Y-%m-%d")
+        if d_s > d_e:
+            d_s, d_e = d_e, d_s
+        start_dt = today_start.replace(year=d_s.year, month=d_s.month, day=d_s.day)
+        end_dt = today_start.replace(year=d_e.year, month=d_e.month, day=d_e.day) + timedelta(days=1)
+        period_lbl = (
+            d_s.strftime("%d/%m/%Y")
+            if d_s == d_e
+            else f"{d_s.strftime('%d/%m/%Y')} - {d_e.strftime('%d/%m/%Y')}"
+        )
+        fn_tag = d_s.strftime("%Y%m%d") if d_s == d_e else f"{d_s.strftime('%Y%m%d')}_{d_e.strftime('%Y%m%d')}"
     elif range_mode == "prev_month" or re.fullmatch(r"\d{4}-\d{2}", str(range_mode or "").strip()):
         if range_mode == "prev_month":
             first_this = today_start.replace(day=1)

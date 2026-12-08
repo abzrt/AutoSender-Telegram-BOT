@@ -354,4 +354,19 @@ def test_ao_dedup_multi_valins_and_ascii_hex_sn() -> None:
     assert merged[0]["qr_odp"] == ""
 
 
+def test_parse_custom_rekap_range() -> None:
+    import pytest
+    from provi_rekap import parse_custom_rekap_range
+
+    assert parse_custom_rekap_range("01/11/2026 - 15/11/2026") == "2026-11-01..2026-11-15"
+    assert parse_custom_rekap_range("15-11-2026 s/d 01-11-2026") == "2026-11-01..2026-11-15"
+    assert parse_custom_rekap_range("2026-11-01..2026-11-10") == "2026-11-01..2026-11-10"
+    assert parse_custom_rekap_range("05/11/2026") == "2026-11-05..2026-11-05"
+    assert parse_custom_rekap_range("11/2026") == "2026-11"
+    assert parse_custom_rekap_range("2026-11") == "2026-11"
+    with pytest.raises(ValueError):
+        parse_custom_rekap_range("tidak valid")
+
+
+
 
