@@ -5344,7 +5344,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    if data.startswith("prov:rekap_xlsx:"):
+    if data.startswith("prov:rekap_xlsx:") and data != "prov:rekap_xlsx:custom":
         range_mode = data.split(":", 2)[2].strip() or "today"
         chat = update.effective_chat
         if chat:
@@ -10562,7 +10562,7 @@ def main() -> None:
             CommandHandler(["start", "help", "menu"], wiz_fallback_menu),
             CallbackQueryHandler(
                 wiz_fallback_callback,
-                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:ont:(?:restart|ukur)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|status:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:(?:add|otplink)$)tech:|(?!techreg:)techreg:)",
+                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:(?:ont:(?:restart|ukur)|rekap_xlsx:custom)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|addwo:|status:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:(?:add|otplink)$)tech:|(?!techreg:)techreg:)",
             ),
         ],
         allow_reentry=True,
