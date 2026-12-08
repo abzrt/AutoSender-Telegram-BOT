@@ -368,5 +368,57 @@ def test_parse_custom_rekap_range() -> None:
         parse_custom_rekap_range("tidak valid")
 
 
+def test_parse_customer_name_ading_and_sonic_standalone_line() -> None:
+    tz = ZoneInfo("Asia/Makassar")
+    t1 = datetime(2026, 11, 21, 12, 29, tzinfo=tz)
+    t2 = datetime(2026, 11, 21, 12, 33, tzinfo=tz)
+
+    ading_txt = """NO SC: AOk426112003544492918c390
+WONUM: WO068872231
+BOOKING DATE: 2026-11-21 11:00:00
+STO: NNK
+PAKET: 75 Mbps Internet
+NO INTERNET: 161502308321
+CUSTOMER NAME: ALDI FAHMI ARRAAZZAAQ
+CONTACT NUMBER: 6289531654060
+ALAMAT: JL. PASAR BARU RT 01
+ODP: ODP-NNK-FC/024
+KORDINAT: 4.143036, 117.658028"""
+    p1 = parse_pt_satu_message(ading_txt, t1, sender_id="6920987634", sender_name="Muhammad Rizqi")
+    assert p1 is not None
+    assert p1["nama_costumer"] == "ALDI FAHMI ARRAAZZAAQ"
+    assert p1["cp_pelanggan"] == "6289531654060"
+    assert p1["alamat_instalasi"] == "JL. PASAR BARU RT 01"
+
+    sonic_txt = """FMC261120152821813002860-AOk426112003544492918c390 /
+WO068872227 / 161502308321
+ALDI FAHMI ARRAAZZAAQ
+___________________________
+
+ZTEGDE7144D7
+Valins ID: 36642100
+Time: 2026-11-21 11:19:29
+Summary ODP: ODP-NNK-FC/024
+Panel: PANEL01
+IP OLT: 172.20.163.5
+Slot: 2
+Port: 7
+@Modaryadekyaa"""
+    s1 = parse_sonic_valins_message(sonic_txt, t2)
+    assert s1 is not None
+    assert s1["nama_costumer"] == "ALDI FAHMI ARRAAZZAAQ"
+    assert s1["no_internet"] == "161502308321"
+    assert s1["valins_id"] == "36642100"
+
+    # Jika di PT1 hanya ada AO tanpa nama pelanggan, fallback dari SONIC tetap mengisi nama_costumer & no_internet
+    p_min = parse_pt_satu_message("AOk426112003544492918c390", t1, sender_id="6920987634", sender_name="Muhammad Rizqi")
+    assert p_min is not None and p_min["nama_costumer"] == ""
+    merged = merge_pt1_and_sonic([p_min], [s1])
+    assert len(merged) == 1
+    assert merged[0]["nama_costumer"] == "ALDI FAHMI ARRAAZZAAQ"
+    assert merged[0]["no_internet"] == "161502308321"
+
+
+
 
 

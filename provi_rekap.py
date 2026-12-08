@@ -192,7 +192,7 @@ def parse_pt_satu_message(
     if not nama_teknisi and sender_name and not sender_is_bot:
         nama_teknisi = sender_name.strip()
 
-    nama_cust = _field(r"Nama\s+(?:Pelanggan|Costumer|Customer)\s*:\s*([^\r\n]+)")
+    nama_cust = _clean_dash(_field(r"(?:Nama\s+(?:Pelanggan|Costumer|Customer)|(?:Customer|Costumer)\s+Name)\s*:\s*([^\r\n]+)"))
     no_inet = _clean_dash(_field(r"(?:Id\s+Pelanggan|No\.?\s*Internet|Internet)\s*:\s*([^\r\n]+)"))
     odp = _clean_dash(_field(r"(?:Summary\s+)?ODP\s*:\s*([^\r\n]+)")).upper()
     if not odp:
@@ -201,12 +201,12 @@ def parse_pt_satu_message(
             odp = odp_m.group(1).upper()
     paket = _clean_dash(_field(r"(?:Package|Paket)\s*:\s*([^\r\n]+)"))
     alamat_m = re.search(
-        r"Alamat(?:\s+Instalasi)?\s*:\s*([\s\S]*?)(?=\r?\n\s*(?:[◾▪•👉🗓📆📍📝🕵]|No\.?\s*HP|CP|Contact|Booking|Koordinat|Catatan|Assigned|\r?\n)|\Z)",
+        r"Alamat(?:\s+Instalasi)?\s*:\s*([\s\S]*?)(?=\r?\n\s*(?:[◾▪•👉🗓📆📍📝🕵]|No\.?\s*HP|CP|Contact|Booking|Koordinat|Kordinat|ODP\s*:|Catatan|Assigned|\r?\n)|\Z)",
         raw,
         re.IGNORECASE,
     )
     alamat = _clean_dash(" ".join(ln.strip() for ln in alamat_m.group(1).splitlines() if ln.strip())) if alamat_m else ""
-    cp = _clean_dash(_field(r"(?:No\.?\s*HP|CP(?:\s+Pelanggan)?|Contact)\s*:\s*([^\r\n]+)"))
+    cp = _clean_dash(_field(r"(?:No\.?\s*HP|CP(?:\s+Pelanggan)?|Contact(?:\s+Number)?)\s*:\s*([^\r\n]+)"))
     booking_date = _clean_dash(_field(r"(?:Booking\s+Date|Tanggal\s+PI|Tgl\s+PI)\s*:\s*([^\r\n]+)"))
     status_booking = _clean_dash(_field(r"(?:Status\s+Booking|Status)\s*:\s*([^\r\n]+)"))
     onu_sn_pt1 = _clean_dash(_field(r"(?:ONU\s*SN|SN\s*ONT|SN)\s*:\s*([^\r\n]+)")).upper()
@@ -306,8 +306,18 @@ def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dic
     wonum = wonum_m.group(1).upper() if wonum_m else ""
     order_m = re.search(r"\b(AO[A-Za-z0-9]{6,}|SC\d{6,}|MO\d{6,})\b", raw)
     no_order = order_m.group(1) if order_m else ""
-    nama_cust = _clean_dash(_field(r"Nama\s+(?:Pelanggan|Costumer|Customer)\s*:\s*([^\r\n]+)"))
+    nama_cust = _clean_dash(_field(r"(?:Nama\s+(?:Pelanggan|Costumer|Customer)|(?:Customer|Costumer)\s+Name)\s*:\s*([^\r\n]+)"))
+    if not nama_cust and (wonum or no_order):
+        m_nc = re.search(r"(?:WO\d{5,}[^\r\n]*)\r?\n([A-Za-z][A-Za-z .'\-]{2,60})\r?\n\s*(?:[_=\-]{3,}|\r?\n)", raw)
+        if m_nc:
+            cand_nc = m_nc.group(1).strip()
+            if not re.match(r"^(?:Valins|Summary|Panel|IP\s+OLT|Slot|Port|Time|ONU|Teknisi|ODP)\b", cand_nc, re.IGNORECASE):
+                nama_cust = cand_nc
     no_inet = _clean_dash(_field(r"(?:Id\s+Pelanggan|No\.?\s*Internet|Internet)\s*:\s*([^\r\n]+)"))
+    if not no_inet and wonum:
+        m_ni = re.search(r"\bWO\d{5,}\s*[/|]\s*(1\d{10,12})\b", raw, re.IGNORECASE)
+        if m_ni:
+            no_inet = m_ni.group(1)
     ip_olt = _clean_dash(_field(r"IP\s+OLT\s*:\s*([^\r\n]+)"))
     slot = _clean_dash(_field(r"Slot\s*:\s*([^\r\n]+)"))
     port = _clean_dash(_field(r"Port\s*:\s*([^\r\n]+)"))
@@ -567,6 +577,10 @@ def merge_pt1_and_sonic(
                 row["no_order"] = str(bc["no_order"]).strip()
             if not row.get("wonum") and bc.get("wonum"):
                 row["wonum"] = str(bc["wonum"]).strip().upper()
+            if not row.get("nama_costumer") and bc.get("nama_costumer"):
+                row["nama_costumer"] = str(bc["nama_costumer"]).strip()
+            if not row.get("no_internet") and bc.get("no_internet"):
+                row["no_internet"] = str(bc["no_internet"]).strip()
 
         # Tahap 2: Prioritas 1. Semua Valins ID (utamakan teks Valins APK yang punya QR ODP/Dropcore) -> 2. ONU SN (ASCII & Hex) -> 3. No.Internet -> 4. ODP+OLT -> 5. ODP
         valins_cands: list[dict[str, Any]] = []
