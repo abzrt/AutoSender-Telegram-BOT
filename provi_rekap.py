@@ -256,9 +256,23 @@ def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dic
         return m.group(1).strip() if m else ""
 
     valins_id = _field(r"Valins\s+ID\s*:\s*([^\r\n]+)")
-    odp = _clean_dash(_field(r"Summary\s+ODP\s*:\s*([^\r\n]+)")).upper()
+    odp = _clean_dash(_field(r"(?:Summary\s+)?ODP\s*:\s*([^\r\n]+)")).upper()
     time_str = _clean_dash(_field(r"Time\s*:\s*([^\r\n]+)"))
     onu_sn = _clean_dash(_field(r"ONU\s+SN\s*:\s*([^\r\n]+)")).upper()
+    if not onu_sn:
+        sn_line_m = re.search(
+            r"^\s*([0-9A-F]{16}|(?:ZTEG|HWTC|FHTT|ALCL|GPON)[A-Z0-9]{8,14})\s*$",
+            raw,
+            re.MULTILINE,
+        )
+        if sn_line_m:
+            onu_sn = sn_line_m.group(1).strip().upper()
+    wonum_m = re.search(r"\b(WO\d{5,})\b", raw, re.IGNORECASE)
+    wonum = wonum_m.group(1).upper() if wonum_m else ""
+    order_m = re.search(r"\b(AO[A-Za-z0-9]{6,}|SC\d{6,}|MO\d{6,})\b", raw)
+    no_order = order_m.group(1) if order_m else ""
+    nama_cust = _clean_dash(_field(r"Nama\s+(?:Pelanggan|Costumer|Customer)\s*:\s*([^\r\n]+)"))
+    no_inet = _clean_dash(_field(r"(?:Id\s+Pelanggan|No\.?\s*Internet|Internet)\s*:\s*([^\r\n]+)"))
     ip_olt = _clean_dash(_field(r"IP\s+OLT\s*:\s*([^\r\n]+)"))
     slot = _clean_dash(_field(r"Slot\s*:\s*([^\r\n]+)"))
     port = _clean_dash(_field(r"Port\s*:\s*([^\r\n]+)"))
@@ -301,7 +315,7 @@ def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dic
             if row_hsi:
                 hsi_map[row_hsi] = (port_no, row_sn)
 
-    if not odp:
+    if not odp and not valins_id:
         return None
 
     return {
@@ -310,6 +324,10 @@ def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dic
         "olt_key": olt_key,
         "time": time_str,
         "onu_sn": onu_sn,
+        "wonum": wonum,
+        "no_order": no_order,
+        "nama_costumer": nama_cust,
+        "no_internet": no_inet,
         "sn_set": sorted(sn_set),
         "qr_odp": qr_odp,
         "dropcore_by_port": dropcore_by_port,
@@ -411,6 +429,10 @@ def merge_pt1_and_sonic(
                     prev[fk] = item[fk]
 
     sonic_by_valins: dict[str, list[dict[str, Any]]] = {}
+    sonic_by_wonum: dict[str, list[dict[str, Any]]] = {}
+    sonic_by_order: dict[str, list[dict[str, Any]]] = {}
+    sonic_by_inet: dict[str, list[dict[str, Any]]] = {}
+    sonic_by_customer: dict[str, list[dict[str, Any]]] = {}
     sonic_by_sn: dict[str, list[dict[str, Any]]] = {}
     sonic_by_hsi: dict[str, list[dict[str, Any]]] = {}
     sonic_by_odp_olt: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -419,6 +441,18 @@ def merge_pt1_and_sonic(
         vid = str(s.get("valins_id") or "").strip()
         if vid:
             sonic_by_valins.setdefault(vid, []).append(s)
+        s_wo = str(s.get("wonum") or "").strip().upper()
+        if s_wo:
+            sonic_by_wonum.setdefault(s_wo, []).append(s)
+        s_ord = str(s.get("no_order") or "").strip().upper()
+        if s_ord:
+            sonic_by_order.setdefault(s_ord, []).append(s)
+        s_inet = str(s.get("no_internet") or "").strip()
+        if s_inet:
+            sonic_by_inet.setdefault(s_inet, []).append(s)
+        s_cust = str(s.get("nama_costumer") or "").strip().upper()
+        if s_cust:
+            sonic_by_customer.setdefault(s_cust, []).append(s)
         for sn_val in (s.get("sn_set") or ([s.get("onu_sn")] if s.get("onu_sn") else [])):
             sn_u = str(sn_val or "").strip().upper()
             if sn_u:
@@ -452,14 +486,39 @@ def merge_pt1_and_sonic(
 
         vid = str(row.get("_valins_id") or "").strip()
         sn_cur = str(row.get("onu_sn") or "").strip().upper()
+        wo_cur = str(row.get("wonum") or "").strip().upper()
+        ord_cur = str(row.get("no_order") or "").strip().upper()
+        cust_cur = str(row.get("nama_costumer") or "").strip().upper()
         inet = str(row.get("no_internet") or "").strip()
         odp = str(row.get("_odp") or "").upper()
         olt_k = str(row.get("_olt_key") or "").strip()
         pt_ts = float(row.get("_ts") or 0)
 
-        # Prioritas: 1. Valins ID -> 2. ONU SN -> 3. No.Internet -> 4. ODP+OLT(Slot/Port) -> 5. ODP
+        # Tahap 1: Cari di SONIC (SS2) via WO / AO / Id Pelanggan / Nama Pelanggan untuk mendapatkan Valins ID & ONU SN
+        if not vid:
+            bridge_cands = (
+                (sonic_by_wonum.get(wo_cur, []) if wo_cur else [])
+                or (sonic_by_order.get(ord_cur, []) if ord_cur else [])
+                or (sonic_by_inet.get(inet, []) if inet else [])
+                or (sonic_by_customer.get(cust_cur, []) if cust_cur else [])
+            )
+            if bridge_cands:
+                bridge_hit = min(bridge_cands, key=lambda c: abs(float(c.get("_ts") or 0) - pt_ts))
+                if bridge_hit.get("valins_id"):
+                    vid = str(bridge_hit["valins_id"]).strip()
+                    row["_valins_id"] = vid
+                if not sn_cur and bridge_hit.get("onu_sn"):
+                    sn_cur = str(bridge_hit["onu_sn"]).strip().upper()
+                    row["onu_sn"] = sn_cur
+
+        # Tahap 2: Prioritas 1. Valins ID (utamakan teks Valins APK yang punya QR ODP/Dropcore) -> 2. ONU SN -> 3. No.Internet -> 4. ODP+OLT -> 5. ODP
+        valins_cands = sonic_by_valins.get(vid, []) if vid else []
+        if valins_cands:
+            qr_cands = [c for c in valins_cands if c.get("qr_odp") or c.get("dropcore_codes")]
+            if qr_cands:
+                valins_cands = qr_cands
         candidates = (
-            (sonic_by_valins.get(vid, []) if vid else [])
+            valins_cands
             or (sonic_by_sn.get(sn_cur, []) if sn_cur else [])
             or (sonic_by_hsi.get(inet, []) if inet else [])
             or (sonic_by_odp_olt.get((odp, olt_k), []) if (odp and olt_k) else [])
@@ -467,7 +526,9 @@ def merge_pt1_and_sonic(
         )
         matched_sonic: dict[str, Any] | None = None
         if candidates:
-            matched_sonic = min(candidates, key=lambda c: abs(float(c.get("_ts") or 0) - pt_ts))
+            qr_pref = [c for c in candidates if c.get("qr_odp") or c.get("dropcore_codes")]
+            pool = qr_pref or candidates
+            matched_sonic = min(pool, key=lambda c: abs(float(c.get("_ts") or 0) - pt_ts))
 
         if matched_sonic:
             hsi_map: dict[str, tuple[str, str]] = matched_sonic.get("hsi_map") or {}
@@ -729,9 +790,10 @@ async def fetch_and_build_provi_rekap(
             ent = await client.get_entity(chat_id)
             title = str(getattr(ent, "title", "") or chat_id)
             # Mulai tepat dari end_dt (offset_date) agar tidak terpotong pesan bulan baru.
-            # Untuk SONIC, perluas jendela [-3 hari, +5 hari] agar Valins yang dikirim beda hari tetap ketemu.
+            # Perluas jendela +5 hari untuk menangkap teks Valins APK (QR-Code ODP & Dropcore) yang dikirim beda hari,
+            # sementara order TASK ASSIGNED di TEAM PT 1 tetap dibatasi ketat pada [start_dt, end_dt).
             fetch_start = start_dt if is_pt1 else (start_dt - timedelta(days=3))
-            fetch_end = end_dt if is_pt1 else (end_dt + timedelta(days=5))
+            fetch_end = end_dt + timedelta(days=5)
             key_scan = "pt1" if is_pt1 else "sonic"
             async for msg in client.iter_messages(chat_id, offset_date=fetch_end, limit=25000):
                 mdt = getattr(msg, "date", None)
@@ -749,6 +811,13 @@ async def fetch_and_build_provi_rekap(
                 if not txt.strip():
                     continue
                 if is_pt1:
+                    up_txt = txt.upper()
+                    if "VALINS ID" in up_txt or "QR-CODE ODP" in up_txt or "QR-CODE DROPCORE" in up_txt:
+                        parsed_v = parse_sonic_valins_message(txt, local_dt)
+                        if parsed_v:
+                            sonic_rows.append(parsed_v)
+                    if local_dt >= end_dt:
+                        continue
                     s_id = getattr(msg, "sender_id", None)
                     s_name = ""
                     s_is_bot = False

@@ -210,3 +210,63 @@ def test_filter_only_7_allowed_provi_technicians() -> None:
     assert merged[0]["nik"] == "16961127"
     assert merged[0]["nama_teknisi"] == "ANDI MUHAMMAD RAJAB"
     assert merged[0]["sto"] == "SNY"
+
+
+def test_four_step_qr_odp_and_dropcore_via_sonic_valins_id() -> None:
+    """Simulasi persis 4 SS: TEAM PT 1 (SS1) -> SONIC (SS2: Valins ID) -> TEAM PT 1 (SS3+SS4: QR ODP & Dropcore) -> Sheet."""
+    tz = ZoneInfo("Asia/Makassar")
+    t1 = datetime(2026, 10, 31, 13, 18, tzinfo=tz)
+    t2 = datetime(2026, 11, 2, 10, 37, tzinfo=tz)
+    t3 = datetime(2026, 11, 2, 9, 35, tzinfo=tz)
+
+    # SS1: TASK ASSIGNED di TEAM PT 1 NUNUKAN
+    pt1 = parse_pt_satu_message(PT1_SAMPLE, t1)
+    assert pt1 is not None
+
+    # SS2: Ringkasan order di SONIC PT.1 NUNUKAN (berisi AO/WO/Nama/Id Pelanggan + Valins ID, TANPA QR)
+    sonic_summary_txt = """DGPS261031153657012360456-AOi4261031033657382d2e920
+WO067574152
+◾ Teknisi: ANJELO (16060723)
+◾ Nama Pelanggan: WIDYA KASIH PERTIWI
+◾ Id Pelanggan : 161502308019
+
+48575443296998BB
+
+Valins ID: 36431237
+Summary ODP: ODP-NNK-FX/048
+Panel: PANEL01
+IP OLT: 172.20.163.21
+Slot: 1
+Port: 3
+@embu_mamo_SK"""
+    sonic_bridge = parse_sonic_valins_message(sonic_summary_txt, t2)
+    assert sonic_bridge is not None
+    assert sonic_bridge["valins_id"] == "36431237"
+    assert sonic_bridge["wonum"] == "WO067574152"
+    assert sonic_bridge["no_order"] == "AOi4261031033657382d2e920"
+    assert sonic_bridge["no_internet"] == "161502308019"
+    assert sonic_bridge["onu_sn"] == "48575443296998BB"
+    assert sonic_bridge["qr_odp"] == ""
+
+    # SS3 + SS4: Teks Valins APK lengkap di TEAM PT 1 NUNUKAN dengan Valins ID: 36431237
+    pt1_valins_full = parse_sonic_valins_message(SONIC_SAMPLE, t3)
+    assert pt1_valins_full is not None
+
+    # Pengalih: Valins ID lain pada ODP yang sama dengan QR berbeda -> TIDAK boleh salah pilih!
+    decoy_txt = SONIC_SAMPLE.replace("36431237", "99999999").replace("T2X0I7XF81NX", "WRONGQR99999").replace("48575443296998BB", "0000000000000000")
+    decoy_valins = parse_sonic_valins_message(decoy_txt, datetime(2026, 10, 31, 13, 20, tzinfo=tz))
+    assert decoy_valins is not None
+
+    merged = merge_pt1_and_sonic([pt1], [sonic_bridge, pt1_valins_full, decoy_valins])
+    assert len(merged) == 1
+    row = merged[0]
+    assert row["onu_sn"] == "48575443296998BB"
+    assert row["qr_odp"] == "T2X0I7XF81NX"
+    assert row["qr_pelanggan"] == "T2X0I7XF81NX"
+
+    xlsx_bytes = build_provi_rekap_xlsx(merged, period_title="Oktober 2026")
+    wb = load_workbook(io.BytesIO(xlsx_bytes))
+    ws = wb["PSB PROVI"]
+    assert ws.cell(row=3, column=16).value == "T2X0I7XF81NX"  # QR PELANGGAN
+    assert ws.cell(row=3, column=17).value == "T2X0I7XF81NX"  # QR ODP
+
