@@ -13,6 +13,7 @@ from typing import Any
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.worksheet.datavalidation import DataValidation
 
 logger = logging.getLogger("telegram-autosender")
 
@@ -699,6 +700,15 @@ def build_provi_rekap_xlsx(
         ws.append([str(r.get(k) or "") for k in field_keys])
 
     ws.freeze_panes = "A3"
+    last_row = max(ws.max_row, 3)
+    ws.auto_filter.ref = f"A2:Q{last_row}"
+    status_dv = DataValidation(
+        type="list",
+        formula1='"OGP,SURVEY,IKR OKE,IKR NOK,ACTCOMP,PS,SALDO,FALLOUT,K. PELANGGAN,K. TEKNIS,KENDALA SISTEM,KENDALA CUACA,VALIDASI,INTEGRASI"',
+        allow_blank=True,
+    )
+    ws.add_data_validation(status_dv)
+    status_dv.add(f"O3:O{last_row}")
     for col in ws.columns:
         max_len = max((len(str(c.value or "")) for c in col), default=10)
         ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 3, 12), 42)

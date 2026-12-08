@@ -97,6 +97,9 @@ def test_parse_merge_and_export_provi_rekap_xlsx() -> None:
     assert ws.cell(row=3, column=6).value == "WO067574152"
     assert ws.cell(row=3, column=11).value == "48575443296998BB"
     assert ws.cell(row=3, column=17).value == "T2X0I7XF81NX"
+    assert ws.auto_filter.ref == "A2:Q3"
+    assert len(ws.data_validations.dataValidation) == 1
+    assert "OGP,SURVEY,IKR OKE" in str(ws.data_validations.dataValidation[0].formula1)
 
     ws_r = wb["REKAP PSB"]
     r_headers = [ws_r.cell(row=1, column=i).value for i in range(1, len(REKAP_PSB_HEADERS) + 1)]
