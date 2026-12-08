@@ -419,6 +419,31 @@ Port: 7
     assert merged[0]["no_internet"] == "161502308321"
 
 
+def test_ao_typo_1_char_merges_by_prefix_and_keeps_full_ao() -> None:
+    tz = ZoneInfo("Asia/Makassar")
+    t1 = datetime(2026, 11, 29, 15, 44, tzinfo=tz)
+    t2 = datetime(2026, 11, 30, 15, 31, tzinfo=tz)
+    m_typo = parse_pt_satu_message(
+        "AOi42611290224557888267d\nOper bang buat besok",
+        t1,
+        sender_id="1433434314",
+        sender_name="Arifin",
+    )
+    m_full = parse_pt_satu_message(
+        "NO SC: AOi42611290224557888267d0\nWONUM: WO069396047\nNO INTERNET: 161502308351\nCUSTOMER NAME: AURA DWIPUTRI SANDRA\nODP: ODP-NNK-FAH/009",
+        t2,
+        sender_id="1433434314",
+        sender_name="Arifin",
+    )
+    assert m_typo and m_full
+    merged = merge_pt1_and_sonic([m_typo, m_full], [])
+    assert len(merged) == 1
+    assert merged[0]["no_order"] == "AOi42611290224557888267d0"
+    assert merged[0]["wonum"] == "WO069396047"
+    assert merged[0]["nama_costumer"] == "AURA DWIPUTRI SANDRA"
+
+
+
 
 
 

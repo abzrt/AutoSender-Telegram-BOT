@@ -93,6 +93,12 @@ def _clean_dash(val: str) -> str:
     return "" if s in ("-", "—", "N/A", "null", "None") else s
 
 
+def _ao_prefix_key(no_order: str) -> str:
+    """Ambil prefix 20 karakter pertama nomor AO (panjang >= 20) agar typo/terpotong 1-2 karakter di akhir tetap menyatu."""
+    s = str(no_order or "").strip().upper()
+    return f"AOPREF:{s[:20]}" if (s.startswith("AO") and len(s) >= 20) else ""
+
+
 def _sn_variants(sn: str) -> list[str]:
     """Hasilkan variasi ONU SN (format vendor ASCII seperti HWTC29657FBB dan format 16-hex 4857544329657FBB)."""
     s = str(sn or "").strip().upper()
@@ -451,12 +457,15 @@ def merge_pt1_and_sonic(
                 item["nik"] = uinfo["nik"]
 
         ord_key = str(item.get("no_order") or "").strip().upper()
+        ao_pref = _ao_prefix_key(ord_key)
         wo_key = str(item.get("wonum") or "").strip().upper()
         rep_id = item.get("_reply_to_id")
         if ord_key and ord_key in alias_to_key:
             key = alias_to_key[ord_key]
         elif wo_key and wo_key in alias_to_key:
             key = alias_to_key[wo_key]
+        elif ao_pref and ao_pref in alias_to_key:
+            key = alias_to_key[ao_pref]
         elif ord_key or wo_key:
             key = ord_key or wo_key
         elif isinstance(rep_id, int) and rep_id in msg_id_to_key:
@@ -469,6 +478,8 @@ def merge_pt1_and_sonic(
 
         if ord_key:
             alias_to_key[ord_key] = key
+        if ao_pref:
+            alias_to_key[ao_pref] = key
         if wo_key:
             alias_to_key[wo_key] = key
         mid = item.get("_msg_id")
@@ -484,6 +495,9 @@ def merge_pt1_and_sonic(
             for fk in fill_fields:
                 if not prev.get(fk) and item.get(fk):
                     prev[fk] = item[fk]
+            # Jika versi AO yang lebih lengkap (misal 25 char vs 24 char typo) masuk, pakai yang lebih lengkap
+            if item.get("no_order") and prev.get("no_order") and len(str(item["no_order"])) > len(str(prev["no_order"])):
+                prev["no_order"] = item["no_order"]
             new_vid = str(item.get("_valins_id") or "").strip()
             if new_vid:
                 prev["_valins_id"] = new_vid
@@ -510,6 +524,9 @@ def merge_pt1_and_sonic(
         s_ord = str(s.get("no_order") or "").strip().upper()
         if s_ord:
             sonic_by_order.setdefault(s_ord, []).append(s)
+            s_pref = _ao_prefix_key(s_ord)
+            if s_pref:
+                sonic_by_order.setdefault(s_pref, []).append(s)
         s_inet = str(s.get("no_internet") or "").strip()
         if s_inet:
             sonic_by_inet.setdefault(s_inet, []).append(s)
@@ -559,9 +576,11 @@ def merge_pt1_and_sonic(
         olt_k = str(row.get("_olt_key") or "").strip()
         pt_ts = float(row.get("_ts") or 0)
 
-        # Tahap 1: Cari di SONIC (SS2) via AO / WO / Id Pelanggan / Nama Pelanggan untuk melengkapi Valins ID & ONU SN terbaru
+        # Tahap 1: Cari di SONIC (SS2) via AO (termasuk prefix 20 char untuk typo) / WO / Id Pelanggan / Nama Pelanggan
+        ord_pref = _ao_prefix_key(ord_cur)
         bridge_cands = (
             (sonic_by_order.get(ord_cur, []) if ord_cur else [])
+            or (sonic_by_order.get(ord_pref, []) if ord_pref else [])
             or (sonic_by_wonum.get(wo_cur, []) if wo_cur else [])
             or (sonic_by_inet.get(inet, []) if inet else [])
             or (sonic_by_customer.get(cust_cur, []) if cust_cur else [])
