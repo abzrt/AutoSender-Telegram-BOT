@@ -93,6 +93,25 @@ def _clean_dash(val: str) -> str:
     return "" if s in ("-", "—", "N/A", "null", "None") else s
 
 
+def _sn_variants(sn: str) -> list[str]:
+    """Hasilkan variasi ONU SN (format vendor ASCII seperti HWTC29657FBB dan format 16-hex 4857544329657FBB)."""
+    s = str(sn or "").strip().upper()
+    if not s:
+        return []
+    out = [s]
+    if len(s) == 12 and s[:4].isalpha() and all(c in "0123456789ABCDEF" for c in s[4:]):
+        hex_pref = "".join(f"{ord(ch):02X}" for ch in s[:4])
+        out.append(hex_pref + s[4:])
+    elif len(s) == 16 and all(c in "0123456789ABCDEF" for c in s):
+        try:
+            pref = bytes.fromhex(s[:8]).decode("ascii")
+            if pref.isalpha():
+                out.append(pref.upper() + s[8:])
+        except Exception:
+            pass
+    return out
+
+
 def infer_type_order(no_order: str, package: str = "", raw_text: str = "") -> str:
     up_ord = str(no_order or "").strip().upper()
     up_pkg = str(package or "").strip().upper()
@@ -298,8 +317,8 @@ def parse_sonic_valins_message(text: str, msg_dt: datetime | None = None) -> dic
     qr_odp = ""
     qr_odp_m = re.search(r"QR-Code\s+ODP\s*\r?\n\s*([A-Za-z0-9_-]+)", raw, re.IGNORECASE)
     if qr_odp_m:
-        cand = qr_odp_m.group(1).strip()
-        if not cand.lower().startswith("qr-code"):
+        cand = _clean_dash(qr_odp_m.group(1).strip())
+        if cand and not cand.lower().startswith("qr-code"):
             qr_odp = cand
 
     # Parse QR-Code Dropcore (nomor port -> kode QR)
@@ -408,6 +427,7 @@ def merge_pt1_and_sonic(
         "_olt_key",
     )
     by_order: dict[str, dict[str, Any]] = {}
+    alias_to_key: dict[str, str] = {}
     msg_id_to_key: dict[int, str] = {}
     for row in sorted(pt1_rows, key=lambda x: float(x.get("_ts") or 0)):
         item = dict(row)
@@ -420,10 +440,15 @@ def merge_pt1_and_sonic(
             if not item.get("nik") and uinfo.get("nik"):
                 item["nik"] = uinfo["nik"]
 
-        own_key = str(item.get("wonum") or item.get("no_order") or "").strip().upper()
+        ord_key = str(item.get("no_order") or "").strip().upper()
+        wo_key = str(item.get("wonum") or "").strip().upper()
         rep_id = item.get("_reply_to_id")
-        if own_key:
-            key = own_key
+        if ord_key and ord_key in alias_to_key:
+            key = alias_to_key[ord_key]
+        elif wo_key and wo_key in alias_to_key:
+            key = alias_to_key[wo_key]
+        elif ord_key or wo_key:
+            key = ord_key or wo_key
         elif isinstance(rep_id, int) and rep_id in msg_id_to_key:
             key = msg_id_to_key[rep_id]
         elif item.get("nama_costumer"):
@@ -432,17 +457,29 @@ def merge_pt1_and_sonic(
             # Reply/pesan terpisah tanpa WO & tanpa parent WO yang dikenal: skip buat baris baru
             continue
 
+        if ord_key:
+            alias_to_key[ord_key] = key
+        if wo_key:
+            alias_to_key[wo_key] = key
         mid = item.get("_msg_id")
         if isinstance(mid, int):
             msg_id_to_key[mid] = key
 
         prev = by_order.get(key)
         if prev is None:
+            vlist = [str(item.get("_valins_id")).strip()] if item.get("_valins_id") else []
+            item["_valins_ids"] = vlist
             by_order[key] = item
         else:
             for fk in fill_fields:
                 if not prev.get(fk) and item.get(fk):
                     prev[fk] = item[fk]
+            new_vid = str(item.get("_valins_id") or "").strip()
+            if new_vid:
+                prev["_valins_id"] = new_vid
+                vlist = prev.setdefault("_valins_ids", [])
+                if new_vid not in vlist:
+                    vlist.append(new_vid)
 
     sonic_by_valins: dict[str, list[dict[str, Any]]] = {}
     sonic_by_wonum: dict[str, list[dict[str, Any]]] = {}
@@ -470,8 +507,7 @@ def merge_pt1_and_sonic(
         if s_cust:
             sonic_by_customer.setdefault(s_cust, []).append(s)
         for sn_val in (s.get("sn_set") or ([s.get("onu_sn")] if s.get("onu_sn") else [])):
-            sn_u = str(sn_val or "").strip().upper()
-            if sn_u:
+            for sn_u in _sn_variants(str(sn_val or "")):
                 sonic_by_sn.setdefault(sn_u, []).append(s)
         odp = str(s.get("odp") or "").upper()
         olt_k = str(s.get("olt_key") or "").strip()
@@ -500,7 +536,10 @@ def merge_pt1_and_sonic(
             if not row.get("sto"):
                 row["sto"] = allowed_t["sto"]
 
+        vid_list: list[str] = [str(v).strip() for v in (row.get("_valins_ids") or []) if str(v).strip()]
         vid = str(row.get("_valins_id") or "").strip()
+        if vid and vid not in vid_list:
+            vid_list.append(vid)
         sn_cur = str(row.get("onu_sn") or "").strip().upper()
         wo_cur = str(row.get("wonum") or "").strip().upper()
         ord_cur = str(row.get("no_order") or "").strip().upper()
@@ -510,32 +549,39 @@ def merge_pt1_and_sonic(
         olt_k = str(row.get("_olt_key") or "").strip()
         pt_ts = float(row.get("_ts") or 0)
 
-        # Tahap 1: Cari di SONIC (SS2) via WO / AO / Id Pelanggan / Nama Pelanggan untuk mendapatkan Valins ID & ONU SN
-        if not vid:
-            bridge_cands = (
-                (sonic_by_wonum.get(wo_cur, []) if wo_cur else [])
-                or (sonic_by_order.get(ord_cur, []) if ord_cur else [])
-                or (sonic_by_inet.get(inet, []) if inet else [])
-                or (sonic_by_customer.get(cust_cur, []) if cust_cur else [])
-            )
-            if bridge_cands:
-                bridge_hit = min(bridge_cands, key=lambda c: abs(float(c.get("_ts") or 0) - pt_ts))
-                if bridge_hit.get("valins_id"):
-                    vid = str(bridge_hit["valins_id"]).strip()
-                    row["_valins_id"] = vid
-                if not sn_cur and bridge_hit.get("onu_sn"):
-                    sn_cur = str(bridge_hit["onu_sn"]).strip().upper()
-                    row["onu_sn"] = sn_cur
+        # Tahap 1: Cari di SONIC (SS2) via AO / WO / Id Pelanggan / Nama Pelanggan untuk melengkapi Valins ID & ONU SN terbaru
+        bridge_cands = (
+            (sonic_by_order.get(ord_cur, []) if ord_cur else [])
+            or (sonic_by_wonum.get(wo_cur, []) if wo_cur else [])
+            or (sonic_by_inet.get(inet, []) if inet else [])
+            or (sonic_by_customer.get(cust_cur, []) if cust_cur else [])
+        )
+        for bc in bridge_cands:
+            bvid = str(bc.get("valins_id") or "").strip()
+            if bvid and bvid not in vid_list:
+                vid_list.append(bvid)
+            if not sn_cur and bc.get("onu_sn"):
+                sn_cur = str(bc["onu_sn"]).strip().upper()
+                row["onu_sn"] = sn_cur
+            if not row.get("no_order") and bc.get("no_order"):
+                row["no_order"] = str(bc["no_order"]).strip()
+            if not row.get("wonum") and bc.get("wonum"):
+                row["wonum"] = str(bc["wonum"]).strip().upper()
 
-        # Tahap 2: Prioritas 1. Valins ID (utamakan teks Valins APK yang punya QR ODP/Dropcore) -> 2. ONU SN -> 3. No.Internet -> 4. ODP+OLT -> 5. ODP
-        valins_cands = sonic_by_valins.get(vid, []) if vid else []
+        # Tahap 2: Prioritas 1. Semua Valins ID (utamakan teks Valins APK yang punya QR ODP/Dropcore) -> 2. ONU SN (ASCII & Hex) -> 3. No.Internet -> 4. ODP+OLT -> 5. ODP
+        valins_cands: list[dict[str, Any]] = []
+        for v_id in vid_list:
+            valins_cands.extend(sonic_by_valins.get(v_id, []))
         if valins_cands:
             qr_cands = [c for c in valins_cands if c.get("qr_odp") or c.get("dropcore_codes")]
             if qr_cands:
                 valins_cands = qr_cands
+        sn_cands: list[dict[str, Any]] = []
+        for sn_v in _sn_variants(sn_cur):
+            sn_cands.extend(sonic_by_sn.get(sn_v, []))
         candidates = (
             valins_cands
-            or (sonic_by_sn.get(sn_cur, []) if sn_cur else [])
+            or sn_cands
             or (sonic_by_hsi.get(inet, []) if inet else [])
             or (sonic_by_odp_olt.get((odp, olt_k), []) if (odp and olt_k) else [])
             or (sonic_by_odp.get(odp, []) if odp else [])

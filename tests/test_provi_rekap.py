@@ -326,3 +326,32 @@ ONU SN: 48575443296D3ABB"""
     assert merged[0]["qr_pelanggan"] == "T2X0F2HYDLAM"
 
 
+def test_ao_dedup_multi_valins_and_ascii_hex_sn() -> None:
+    """Pastikan pesan AO saja + AO|WO menyatu jadi 1 baris, multi-Valins ID memilih yang ber-QR, dan HWTC <-> 48575443 cocok."""
+    tz = ZoneInfo("Asia/Makassar")
+    m_ao_only = parse_pt_satu_message(
+        "AOk4261104041809036f5ee50\nTeknisi: ALIF JUNAIDI (16031793)\nHWTC29657FBB\nValins ID: 36450561 | ODP-NNK-FJ/064",
+        datetime(2026, 11, 3, 8, 8, tzinfo=tz),
+    )
+    m_ao_wo = parse_pt_satu_message(
+        "AO/SC | WO: AOk4261104041809036f5ee50 | WO067851269\nTeknisi: ALIF JUNAIDI (16031793)\nNama Pelanggan: ASRUL\nId Pelanggan: 162511006509\nODP: ODP-NNK-FJ/064",
+        datetime(2026, 11, 3, 8, 36, tzinfo=tz),
+    )
+    s_new = parse_sonic_valins_message(
+        "DGPS-AOk4261104041809036f5ee50 | WO067851269\nValins ID: 36450858 | ODP-NNK-FJ/064",
+        datetime(2026, 11, 3, 8, 54, tzinfo=tz),
+    )
+    v_full = parse_sonic_valins_message(
+        "Valins ID: 36450858\nSummary ODP: ODP-NNK-FJ/064\nQR-Code ODP\n-\nQR-Code Dropcore\n1. T2X05NO2AHLN\nONU SN: 4857544329657FBB",
+        datetime(2026, 11, 3, 8, 36, tzinfo=tz),
+    )
+    assert m_ao_only and m_ao_wo and s_new and v_full
+    merged = merge_pt1_and_sonic([m_ao_only, m_ao_wo], [s_new, v_full])
+    assert len(merged) == 1
+    assert merged[0]["no_order"] == "AOk4261104041809036f5ee50"
+    assert merged[0]["wonum"] == "WO067851269"
+    assert merged[0]["qr_pelanggan"] == "T2X05NO2AHLN"
+    assert merged[0]["qr_odp"] == ""
+
+
+
