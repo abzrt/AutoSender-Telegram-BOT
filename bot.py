@@ -2486,6 +2486,7 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     config.schedules_file.parent,
                     f"MAIN_MENU:{update.effective_chat.id}",
                     [{"chat_id": update.effective_chat.id, "message_id": sent_t.message_id}],
+                    preserve_message_ids=[update.message.message_id] if getattr(update.message, "message_id", None) else None,
                 )
             return
         await deny_access(update, state_dir=config.schedules_file.parent)
@@ -2499,6 +2500,7 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             config.schedules_file.parent,
             f"MAIN_MENU:{update.effective_chat.id}",
             [{"chat_id": update.effective_chat.id, "message_id": sent_m.message_id}],
+            preserve_message_ids=[update.message.message_id] if getattr(update.message, "message_id", None) else None,
         )
 
 
@@ -6720,6 +6722,38 @@ def format_dispatch_caption_and_markup(plain_caption: str) -> tuple[str, InlineK
     return html_caption, markup
 
 
+async def _sweep_private_chat_before_menu(
+    bot: Any,
+    chat_id: int | str,
+    keep_message_ids: set[int],
+    *,
+    skip_message_ids: set[int] | None = None,
+    window: int = 100,
+) -> int:
+    """Hapus batch kiriman sebelumnya di chat pribadi saat Menu Utama muncul agar tampilan tetap bersih."""
+    norm_cid = _normalize_chat_id(chat_id)
+    if not isinstance(norm_cid, int) or norm_cid <= 0 or not keep_message_ids:
+        return 0
+    delete_batch = getattr(bot, "delete_messages", None)
+    if not callable(delete_batch):
+        return 0
+    anchor_id = min(keep_message_ids)
+    start_id = max(1, anchor_id - max(1, window))
+    excluded = keep_message_ids | (skip_message_ids or set())
+    ids_to_delete = [mid for mid in range(start_id, anchor_id) if mid not in excluded]
+    if not ids_to_delete:
+        return 0
+    deleted = 0
+    for i in range(0, len(ids_to_delete), 100):
+        chunk = ids_to_delete[i : i + 100]
+        try:
+            await delete_batch(chat_id=norm_cid, message_ids=chunk)
+            deleted += len(chunk)
+        except TelegramError as exc:
+            logger.debug("Sweep private chat %s gagal (%s..%s): %s", norm_cid, chunk[0], chunk[-1], exc)
+    return deleted
+
+
 async def replace_previous_wo_messages(
     bot: Any,
     state_dir: Path,
@@ -6727,6 +6761,7 @@ async def replace_previous_wo_messages(
     new_sent: list[dict[str, Any]],
     *,
     extra_keys: list[str] | None = None,
+    preserve_message_ids: list[int] | None = None,
 ) -> int:
     """Hapus otomatis kiriman Telegram sebelumnya untuk kunci yang sama (pribadi/grup/channel/@username), lalu simpan message_id terbaru."""
     if not wo_key or not new_sent:
@@ -6761,6 +6796,7 @@ async def replace_previous_wo_messages(
 
         deleted = 0
         seen_prev: set[tuple[str, int]] = set()
+        deleted_prev_ids: set[int] = set()
         for item in prev_items:
             try:
                 cid = _normalize_chat_id(item["chat_id"])
@@ -6773,6 +6809,22 @@ async def replace_previous_wo_messages(
             seen_prev.add(pair)
             if await _safe_delete_message(bot, cid, mid):
                 deleted += 1
+                deleted_prev_ids.add(mid)
+
+        if wo_key.startswith("MAIN_MENU:"):
+            target_cid = normalized_new[0]["chat_id"]
+            keep_ids = {int(r["message_id"]) for r in normalized_new if r["chat_id"] == target_cid}
+            for pm in preserve_message_ids or []:
+                try:
+                    keep_ids.add(int(pm))
+                except Exception:
+                    continue
+            await _sweep_private_chat_before_menu(
+                bot,
+                target_cid,
+                keep_ids,
+                skip_message_ids=deleted_prev_ids,
+            )
 
         for k in all_keys:
             data[k] = normalized_new

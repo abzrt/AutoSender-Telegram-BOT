@@ -1312,6 +1312,39 @@ def test_oss_fallback_only_triggers_in_add_wo_mode(tmp_path, monkeypatch) -> Non
     asyncio.run(_run())
 
 
+@pytest.mark.anyio
+async def test_main_menu_sweeps_previous_private_chat_messages_only(tmp_path) -> None:
+    from bot import replace_previous_wo_messages
+
+    # 1. Chat pribadi (chat_id > 0): sweep batch menghapus pesan sebelum /menu & Menu Utama terbaru
+    bot_priv = AsyncMock()
+    await replace_previous_wo_messages(
+        bot_priv,
+        tmp_path,
+        "MAIN_MENU:217411824",
+        [{"chat_id": 217411824, "message_id": 150}],
+        preserve_message_ids=[149],
+    )
+    bot_priv.delete_messages.assert_awaited_once()
+    call_kwargs = bot_priv.delete_messages.call_args.kwargs
+    assert call_kwargs["chat_id"] == 217411824
+    assert 148 in call_kwargs["message_ids"]
+    assert 49 in call_kwargs["message_ids"]
+    assert 149 not in call_kwargs["message_ids"]
+    assert 150 not in call_kwargs["message_ids"]
+
+    # 2. Chat grup (chat_id < 0): TIDAK boleh sweep batch agar pesan anggota grup tetap aman
+    bot_grp = AsyncMock()
+    await replace_previous_wo_messages(
+        bot_grp,
+        tmp_path,
+        "MAIN_MENU:-100999888",
+        [{"chat_id": -100999888, "message_id": 200}],
+    )
+    bot_grp.delete_messages.assert_not_called()
+
+
+
 
 
 
