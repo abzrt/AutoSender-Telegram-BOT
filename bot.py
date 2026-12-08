@@ -1901,8 +1901,7 @@ def get_tech_commands(division: str = "") -> list[BotCommand]:
         BotCommand("menu", "Buka menu teknisi"),
         BotCommand("assign", assign_desc),
         BotCommand("cek", cek_desc),
-        BotCommand("ukuront", "Ukur ONT via I-Booster"),
-        BotCommand("restartont", "Restart ONT via I-Booster"),
+        BotCommand("ukuront", "Ukur / Restart ONT via I-Booster"),
         BotCommand("cancel", "Batalkan proses saat ini"),
     ]
 
@@ -8548,7 +8547,7 @@ async def cmd_ukuront(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     if not args:
         context.user_data["ont_mode"] = "ukur"
         await update.message.reply_html(
-            "<b>📶 Ukur ONT (I-Booster)</b>\n\n"
+            "<b>📶 Ukur / Restart ONT (I-Booster)</b>\n\n"
             "Silakan langsung ketik <b>Nomor Internet</b> (contoh: <code>162511006691</code>):",
             reply_markup=build_cancel_keyboard(),
         )
@@ -10337,8 +10336,7 @@ async def post_init(application: Application) -> None:
         BotCommand("cek", "Cek status tiket INC / WO / AO / SC (Lensa Ops)"),
         BotCommand("sto", "Filter STO aktif (NNK, SNY, MLN, TPE)"),
         BotCommand("checklist", "Checklist hasil pekerjaan (Prov/Assur/Maint)"),
-        BotCommand("restartont", "Restart ONT via I-Booster (Lensa)"),
-        BotCommand("ukuront", "Ukur ONT via I-Booster (Lensa)"),
+        BotCommand("ukuront", "Ukur / Restart ONT via I-Booster (Lensa)"),
         BotCommand("listpsb", "Lihat List PSB Harian Provisioning"),
         BotCommand("rekappsb", "Rekap lengkap Provisioning (Excel .xlsx)"),
         BotCommand("listclosing", "Lihat List Closing Tiket Assurance"),
@@ -10456,7 +10454,7 @@ def main() -> None:
             CommandHandler("restore", restore_start),
             CallbackQueryHandler(ont_ask_start, pattern=r"^prov:ont:(restart|ukur)$"),
             CommandHandler(["restartont", "rebootont"], cmd_restartont),
-            CommandHandler(["ukuront", "ukur"], cmd_ukuront),
+            CommandHandler(["ukuront", "ukur", "ont"], cmd_ukuront),
             CallbackQueryHandler(ops_assign_start, pattern=r"^ops:(?:assign|addwo):(prov|assur)$"),
             CallbackQueryHandler(ops_status_start, pattern=r"^ops:status:(prov|assur)$"),
             CallbackQueryHandler(ops_filter_start, pattern=r"^ops:filter$"),
