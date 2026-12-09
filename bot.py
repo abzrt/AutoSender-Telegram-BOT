@@ -220,6 +220,9 @@ ADING_TECH_MENTIONS: dict[str, str] = {
     "ANJELLO": "@embu_mamo_SK",
 }
 
+ADING_AUTO_ASSIGN_GROUP_ID: int = -1003939570872
+_ADING_AUTO_ASSIGN_DEDUP: dict[str, float] = {}
+
 
 def build_main_menu_keyboard() -> InlineKeyboardMarkup:
     """Keyboard menu awal bot dengan 3 divisi utama + menu Setting."""
@@ -290,8 +293,9 @@ def build_provisioning_menu_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def build_ading_menu_keyboard() -> InlineKeyboardMarkup:
+def build_ading_menu_keyboard(auto_assign_enabled: bool = True) -> InlineKeyboardMarkup:
     """Sub-menu khusus integrasi ADING Mobile di dalam Provisioning."""
+    aa_lbl = "🤖 Auto-Assign ADING: ON ✅" if auto_assign_enabled else "🤖 Auto-Assign ADING: OFF ❌"
     return InlineKeyboardMarkup(
         [
             [
@@ -307,6 +311,7 @@ def build_ading_menu_keyboard() -> InlineKeyboardMarkup:
                 )
             ],
             [InlineKeyboardButton("🌐 Buka Web ADING (ading.web.id)", url="https://ading.web.id/")],
+            [InlineKeyboardButton(aa_lbl, callback_data="ading:autoassign:toggle")],
             [InlineKeyboardButton("👷 Mapping Teknisi (Channel + Pribadi)", callback_data="ading:techmap")],
             [
                 InlineKeyboardButton("🧪 Test Kirim ADING", callback_data="ading:test"),
@@ -873,6 +878,28 @@ async def track_group_activity(update: Update, context: ContextTypes.DEFAULT_TYP
                         [{"chat_id": chat.id, "message_id": msg.message_id}],
                         extra_keys=wo_keys[1:],
                     )
+
+    # Auto-Assign Lensa Ops saat teknisi update SN ONT di grup ADING - NUNUKAN
+    if chat.id == ADING_AUTO_ASSIGN_GROUP_ID and msg:
+        g_txt = (msg.caption or msg.text or "").strip()
+        if g_txt:
+            ent_uids: list[int] = []
+            for ent in list(getattr(msg, "entities", None) or []) + list(getattr(msg, "caption_entities", None) or []):
+                u_obj = getattr(ent, "user", None)
+                if u_obj is not None and getattr(u_obj, "id", None) is not None:
+                    ent_uids.append(int(u_obj.id))
+                u_url = str(getattr(ent, "url", "") or "")
+                m_u = re.search(r"tg://user\?id=(\d+)", u_url)
+                if m_u:
+                    ent_uids.append(int(m_u.group(1)))
+            asyncio.create_task(
+                _handle_ading_auto_assign(
+                    context.application,
+                    int(chat.id),
+                    g_txt,
+                    list(dict.fromkeys(ent_uids)),
+                )
+            )
 
     # Pasif perbarui @username jika pengirim sudah tersimpan di Kelola Target (tanpa menambah user baru)
     user = update.effective_user
@@ -5582,10 +5609,16 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 raise
         return
 
-    if data == "menu:ading":
+    if data in ("menu:ading", "ading:autoassign:toggle"):
+        aa_state = load_ading_auto_assign_state(config.schedules_file.parent)
+        if data == "ading:autoassign:toggle":
+            aa_state["enabled"] = not bool(aa_state.get("enabled", True))
+            save_ading_auto_assign_state(config.schedules_file.parent, aa_state)
+        aa_on = bool(aa_state.get("enabled", True))
         chat_id = update.effective_chat.id if update.effective_chat else "N/A"
         thread_id = getattr(query.message, "message_thread_id", None) if query.message else None
         thread_line = f"\n🧵 Topic/Thread ID: <code>{thread_id}</code>" if thread_id is not None else ""
+        aa_status_txt = "<b>AKTIF ✅</b>" if aa_on else "<b>NONAKTIF ❌</b>"
         await query.edit_message_text(
             "<b>📱 ADING Mobile — Auto-Dispatch WFM FLOW</b>\n\n"
             "<b>Alur Otomatis:</b>\n"
@@ -5593,12 +5626,14 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             "2. Aplikasi otomatis klik <b>Salin</b> &amp; ambil <b>WONUM</b>\n"
             "3. Aplikasi buka <b>FLOW Telkom Akses</b> (sesi OTP tersimpan di background)\n"
             "4. Crop kartu <b>Workorder</b> &amp; kirim otomatis <b>SS + Data Salin</b> ke Telegram ini\n\n"
+            f"<b>🤖 Auto-Assign Grup ADING - NUNUKAN:</b> {aa_status_txt}\n"
+            f"📌 Grup: <code>{ADING_AUTO_ASSIGN_GROUP_ID}</code> (pemicu: <code>SN ONT</code> terisi)\n\n"
             "<b>Konfigurasi Tujuan Chat Ini:</b>\n"
             f"🆔 Chat ID: <code>{chat_id}</code>{thread_line}\n"
             "🤖 Bot: <code>@biarndalupa_bot</code>\n\n"
             "Gunakan tombol di bawah untuk download APK terbaru atau test koneksi:",
             parse_mode="HTML",
-            reply_markup=build_ading_menu_keyboard(),
+            reply_markup=build_ading_menu_keyboard(auto_assign_enabled=aa_on),
         )
         return
 
@@ -6840,6 +6875,321 @@ async def replace_previous_wo_messages(
         except Exception as exc:
             logger.warning("Gagal menyimpan wo_dispatch_messages.json: %s", exc)
         return deleted
+
+
+# ==================== AUTO-ASSIGN GRUP ADING - NUNUKAN ====================
+
+
+def load_ading_auto_assign_state(state_dir: Path) -> dict[str, Any]:
+    """Muat status toggle, deduplikasi order, & riwayat Auto-Assign grup ADING."""
+    path = state_dir / "ading_auto_assign.json"
+    default: dict[str, Any] = {"enabled": True, "assigned": {}, "recent": []}
+    if not path.exists():
+        return default
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return {
+                "enabled": bool(loaded.get("enabled", True)),
+                "assigned": loaded.get("assigned") if isinstance(loaded.get("assigned"), dict) else {},
+                "recent": loaded.get("recent") if isinstance(loaded.get("recent"), list) else [],
+            }
+    except Exception:
+        pass
+    return default
+
+
+def save_ading_auto_assign_state(state_dir: Path, data: dict[str, Any]) -> None:
+    path = state_dir / "ading_auto_assign.json"
+    try:
+        assigned = data.get("assigned") if isinstance(data.get("assigned"), dict) else {}
+        if len(assigned) > 500:
+            for old_k in list(assigned.keys())[:-500]:
+                assigned.pop(old_k, None)
+        payload = {
+            "enabled": bool(data.get("enabled", True)),
+            "assigned": assigned,
+            "recent": list(data.get("recent") or [])[:15],
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Gagal menyimpan ading_auto_assign.json: %s", exc)
+
+
+def parse_ading_group_update(text: str, *, entity_user_ids: list[int] | None = None) -> dict[str, Any] | None:
+    """Parse pesan update grup ADING - NUNUKAN; hanya valid jika SN ONT sudah terisi & ada NO WONUM / NO SC."""
+    if not text or not text.strip():
+        return None
+    fields: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        m = re.match(r"^\s*([A-Za-z0-9 _./-]+?)\s*:\s*(.*)$", raw_line)
+        if not m:
+            continue
+        k = re.sub(r"\s+", " ", m.group(1).strip().upper())
+        v = m.group(2).strip()
+        if k and k not in fields:
+            fields[k] = v
+
+    sn_ont = (fields.get("SN ONT") or fields.get("ONU SN") or "").strip()
+    sn_clean = re.sub(r"[^A-Za-z0-9]", "", sn_ont)
+    if not sn_ont or sn_ont.upper() in {"-", "--", "N/A", "NA", "NONE", "NULL", "BELUM", "KOSONG"} or len(sn_clean) < 6:
+        return None
+
+    no_wonum = (fields.get("NO WONUM") or fields.get("WONUM") or fields.get("NO WO") or "").strip()
+    no_sc = (fields.get("NO SC") or fields.get("SC") or fields.get("NO AO") or fields.get("AO") or "").strip()
+    for bad in ("-", "--", "N/A", "NA", "NONE"):
+        if no_wonum.upper() == bad:
+            no_wonum = ""
+        if no_sc.upper() == bad:
+            no_sc = ""
+
+    queries = list(dict.fromkeys([q for q in (no_wonum, no_sc) if q]))
+    if not queries:
+        return None
+
+    return {
+        "queries": queries,
+        "no_wonum": no_wonum,
+        "no_sc": no_sc,
+        "sto": (fields.get("STO") or "").strip().upper(),
+        "sn_ont": sn_ont,
+        "nama_tim": (fields.get("NAMA TIM") or fields.get("TEKNISI") or "").strip(),
+        "customer": (fields.get("NAMA PELANGGAN") or fields.get("CUSTOMER NAME") or "").strip(),
+        "status": (fields.get("STATUS") or "").strip().upper(),
+        "entity_user_ids": list(dict.fromkeys(int(u) for u in (entity_user_ids or []))),
+    }
+
+
+def _match_ading_technician(
+    nama_tim: str,
+    entity_user_ids: list[int] | None,
+    tech_users: dict[str, dict[str, str]],
+    ops_technicians: list[dict[str, str]],
+    *,
+    sto: str = "",
+) -> tuple[str, str]:
+    """Cocokkan NAMA TIM / hyperlink user Telegram ke (nik, label) teknisi Lensa Ops."""
+    ops_by_nik = {str(t.get("value") or "").strip(): str(t.get("label") or t.get("value") or "").strip() for t in ops_technicians if t.get("value")}
+
+    # 1. Prioritas tertinggi: hyperlink Telegram user_id pada NAMA TIM -> tech_users.json
+    for uid in entity_user_ids or []:
+        info = tech_users.get(str(uid))
+        if isinstance(info, dict):
+            nik = str(info.get("nik") or "").strip()
+            if nik:
+                return nik, ops_by_nik.get(nik) or str(info.get("name") or nik)
+
+    clean_tim = re.sub(r"\([^)]*\)", " ", nama_tim or "").strip().upper()
+    clean_tim = re.sub(r"[^A-Z0-9\s]", " ", clean_tim)
+    tokens = [tok for tok in clean_tim.split() if len(tok) >= 2]
+    if not tokens:
+        return "", ""
+
+    # 2. Cocokkan nama bersih ke tech_users.json (prioritaskan STO & PROVISIONING)
+    tu_matches: list[tuple[int, str, str]] = []
+    for _uid, info in (tech_users or {}).items():
+        if not isinstance(info, dict):
+            continue
+        nik = str(info.get("nik") or "").strip()
+        t_name = re.sub(r"[^A-Z0-9\s]", " ", str(info.get("name") or "").upper())
+        if not nik or not t_name.strip():
+            continue
+        t_words = set(t_name.split())
+        if all(tok in t_words for tok in tokens) or (len(tokens) == 1 and tokens[0] in t_name):
+            score = 0
+            if sto and str(info.get("sto") or "").strip().upper() == sto.upper():
+                score += 10
+            if str(info.get("division") or "").strip().upper() == "PROVISIONING":
+                score += 5
+            if all(tok in t_words for tok in tokens):
+                score += 3
+            tu_matches.append((score, nik, ops_by_nik.get(nik) or str(info.get("name") or nik)))
+    if tu_matches:
+        tu_matches.sort(key=lambda x: x[0], reverse=True)
+        return tu_matches[0][1], tu_matches[0][2]
+
+    # 3. Cocokkan langsung ke daftar teknisi Lensa Ops (value=NIK, label="NIK - NAMA ...")
+    ops_matches: list[tuple[int, str, str]] = []
+    for t in ops_technicians:
+        nik = str(t.get("value") or "").strip()
+        lbl = str(t.get("label") or nik).strip()
+        lbl_up = re.sub(r"[^A-Z0-9\s]", " ", lbl.upper())
+        lbl_words = set(lbl_up.split())
+        if not nik:
+            continue
+        if all(tok in lbl_words for tok in tokens) or (len(tokens) == 1 and len(tokens[0]) >= 4 and tokens[0] in lbl_up):
+            score = 0
+            if all(tok in lbl_words for tok in tokens):
+                score += 10
+            if "ASSURANCE" not in lbl.upper():
+                score += 3
+            if "PROVISIONING" in lbl.upper():
+                score += 5
+            ops_matches.append((score, nik, lbl))
+    if ops_matches:
+        ops_matches.sort(key=lambda x: x[0], reverse=True)
+        return ops_matches[0][1], ops_matches[0][2]
+
+    return "", ""
+
+
+async def _handle_ading_auto_assign(
+    application: Any,
+    chat_id: int,
+    text: str,
+    entity_user_ids: list[int] | None = None,
+) -> bool:
+    """Jalankan Auto-Assign Lensa Ops otomatis saat pesan grup ADING - NUNUKAN sudah berisi SN ONT."""
+    if int(chat_id) != ADING_AUTO_ASSIGN_GROUP_ID:
+        return False
+    config: BotConfig | None = application.bot_data.get("config")
+    if config is None:
+        return False
+    state_dir = config.schedules_file.parent
+    aa_state = load_ading_auto_assign_state(state_dir)
+    if not aa_state.get("enabled", True):
+        return False
+
+    parsed = parse_ading_group_update(text, entity_user_ids=entity_user_ids)
+    if not parsed:
+        return False
+
+    dedup_key = parsed["queries"][0].upper()
+    now_ts = datetime.now(config.tzinfo).timestamp()
+    if now_ts - _ADING_AUTO_ASSIGN_DEDUP.get(dedup_key, 0.0) < 600.0:
+        return False
+    if dedup_key in (aa_state.get("assigned") or {}):
+        return False
+    _ADING_AUTO_ASSIGN_DEDUP[dedup_key] = now_ts
+
+    worker: OpsAssignWorker = application.bot_data.setdefault("ops_worker", OpsAssignWorker(state_dir))
+    admin_ids = sorted(get_all_admin_ids(config, application.bot_data))
+
+    async def _notify_admins(msg_html: str) -> None:
+        for aid in admin_ids:
+            try:
+                await application.bot.send_message(chat_id=aid, text=msg_html, parse_mode="HTML")
+            except Exception as exc:
+                logger.debug("[ADING-AUTOASSIGN] Gagal kirim notif ke admin %s: %s", aid, exc)
+
+    search_res: dict[str, Any] | None = None
+    used_query = dedup_key
+    last_err = ""
+    for q in parsed["queries"]:
+        try:
+            search_res = await worker.search_order(q, _notify_admins)
+            used_query = q
+            break
+        except Exception as exc:
+            last_err = str(exc)
+
+    if search_res is None:
+        _ADING_AUTO_ASSIGN_DEDUP.pop(dedup_key, None)
+        logger.warning("[ADING-AUTOASSIGN] Order %s tidak ditemukan di Lensa Ops: %s", parsed["queries"], last_err)
+        await _notify_admins(
+            "⚠️ <b>Auto-Assign ADING Gagal (Order Tidak Ditemukan)</b>\n\n"
+            f"📋 Order: <code>{html.escape(' / '.join(parsed['queries']))}</code>\n"
+            f"📶 SN ONT: <code>{html.escape(parsed['sn_ont'])}</code>\n"
+            f"👷 Nama Tim: <b>{html.escape(parsed['nama_tim'] or '-')}</b>\n"
+            f"❌ Detail: <code>{html.escape(last_err[:200])}</code>"
+        )
+        return False
+
+    order_data = search_res.get("order") or {}
+    sto = str(search_res.get("sto") or parsed.get("sto") or "").strip().upper()
+    ops_techs = search_res.get("technicians") or []
+    tech_users = load_tech_users(state_dir)
+    tech_nik, tech_label = _match_ading_technician(
+        parsed["nama_tim"],
+        parsed["entity_user_ids"],
+        tech_users,
+        ops_techs,
+        sto=sto,
+    )
+    if not tech_nik:
+        _ADING_AUTO_ASSIGN_DEDUP.pop(dedup_key, None)
+        logger.warning("[ADING-AUTOASSIGN] Teknisi '%s' tidak cocok untuk order %s (STO %s)", parsed["nama_tim"], used_query, sto)
+        await _notify_admins(
+            "⚠️ <b>Auto-Assign ADING Gagal (Teknisi Tidak Cocok)</b>\n\n"
+            f"📋 Order: <code>{html.escape(used_query)}</code>\n"
+            f"🏢 STO: <code>{html.escape(sto or '-')}</code>\n"
+            f"📶 SN ONT: <code>{html.escape(parsed['sn_ont'])}</code>\n"
+            f"👷 Nama Tim di Grup: <b>{html.escape(parsed['nama_tim'] or '-')}</b>\n"
+            "💡 Pastikan nama/NIK teknisi terdaftar di <b>Kelola Teknisi</b> atau cocok dengan Lensa Ops."
+        )
+        return False
+
+    # Skip jika order sudah ter-assign ke NIK yang sama
+    current_chief = str(
+        order_data.get("chief")
+        or order_data.get("chief_nik")
+        or order_data.get("labor")
+        or order_data.get("Labor")
+        or ""
+    ).strip()
+    if current_chief and current_chief == tech_nik:
+        aa_state.setdefault("assigned", {})[dedup_key] = {
+            "nik": tech_nik,
+            "tech": tech_label,
+            "sn_ont": parsed["sn_ont"],
+            "time": datetime.now(config.tzinfo).strftime("%Y-%m-%d %H:%M:%S"),
+            "skipped": True,
+        }
+        save_ading_auto_assign_state(state_dir, aa_state)
+        logger.info("[ADING-AUTOASSIGN] Order %s sudah ter-assign ke %s (%s), skip.", used_query, tech_label, tech_nik)
+        return True
+
+    try:
+        res = await worker.assign_order(order_data, tech_nik, _notify_admins, reason="Auto Assign ADING")
+    except Exception as exc:
+        _ADING_AUTO_ASSIGN_DEDUP.pop(dedup_key, None)
+        logger.warning("[ADING-AUTOASSIGN] Gagal assign %s ke %s (%s): %s", used_query, tech_label, tech_nik, exc)
+        await _notify_admins(
+            "❌ <b>Auto-Assign ADING Gagal</b>\n\n"
+            f"📋 Order: <code>{html.escape(used_query)}</code>\n"
+            f"🏢 STO: <code>{html.escape(sto or '-')}</code>\n"
+            f"📶 SN ONT: <code>{html.escape(parsed['sn_ont'])}</code>\n"
+            f"👷 Teknisi: <b>{html.escape(tech_label)}</b> (<code>{html.escape(tech_nik)}</code>)\n"
+            f"❌ Error: <code>{html.escape(str(exc)[:220])}</code>"
+        )
+        return False
+
+    cust_val = parsed["customer"] or str(order_data.get("Customer Name") or order_data.get("customer_name") or "").strip()
+    record_checklist_order(
+        state_dir,
+        config.tzinfo,
+        "provisioning",
+        used_query,
+        customer=cust_val[:60],
+        tech=tech_label,
+        area=f"STO {sto}" if sto else "",
+    )
+    now_str = datetime.now(config.tzinfo).strftime("%Y-%m-%d %H:%M:%S")
+    aa_state.setdefault("assigned", {})[dedup_key] = {
+        "order": used_query,
+        "nik": tech_nik,
+        "tech": tech_label,
+        "sn_ont": parsed["sn_ont"],
+        "time": now_str,
+    }
+    recent = list(aa_state.get("recent") or [])
+    recent.insert(0, {"order": used_query, "tech": tech_label, "nik": tech_nik, "sn_ont": parsed["sn_ont"], "time": now_str})
+    aa_state["recent"] = recent[:15]
+    save_ading_auto_assign_state(state_dir, aa_state)
+
+    resp_preview = str(res.get("response") or "Berhasil di-assign").strip()[:200]
+    await _notify_admins(
+        "✅ <b>Auto-Assign ADING Berhasil!</b>\n\n"
+        f"📋 Order: <code>{html.escape(used_query)}</code>\n"
+        f"🏢 STO: <code>{html.escape(sto or '-')}</code>\n"
+        f"👤 Pelanggan: <b>{html.escape(cust_val or '-')}</b>\n"
+        f"📶 SN ONT: <code>{html.escape(parsed['sn_ont'])}</code>\n"
+        f"👷 Teknisi: <b>{html.escape(tech_label)}</b> (<code>{html.escape(tech_nik)}</code>)\n"
+        f"📌 Respon: <code>{html.escape(resp_preview)}</code>"
+    )
+    logger.info("[ADING-AUTOASSIGN] Sukses assign %s -> %s (%s) [SN=%s]", used_query, tech_label, tech_nik, parsed["sn_ont"])
+    return True
 
 
 # ==================== LIST PSB HARIAN OTOMATIS ====================
@@ -10261,6 +10611,8 @@ async def post_init(application: Application) -> None:
         bot=application.bot,
         get_admin_ids=lambda: get_all_admin_ids(config, application.bot_data),
         get_tech_users=lambda: load_tech_users(config.schedules_file.parent),
+        on_group_message=lambda cid, txt, uids: _handle_ading_auto_assign(application, cid, txt, uids),
+        group_watch_ids={ADING_AUTO_ASSIGN_GROUP_ID},
     )
     application.bot_data["otp_forwarder"] = otp_fwd
     application.bot_data["otp_login_mgr"] = TechOtpLoginManager(

@@ -273,12 +273,16 @@ class AutoOtpForwarder:
         bot: Any,
         get_admin_ids: Callable[[], set[int]],
         get_tech_users: Callable[[], dict[str, dict[str, str]]],
+        on_group_message: Any | None = None,
+        group_watch_ids: set[int] | None = None,
     ) -> None:
         self.state_dir = state_dir
         self.tz = tz
         self.bot = bot
         self.get_admin_ids = get_admin_ids
         self.get_tech_users = get_tech_users
+        self.on_group_message = on_group_message
+        self.group_watch_ids: set[int] = set(group_watch_ids or set())
         self._dedup: dict[str, float] = {}
         self._tech_tasks: dict[str, asyncio.Task[Any]] = {}
         self._self_bot_username: str = ""
@@ -372,9 +376,43 @@ class AutoOtpForwarder:
                     await asyncio.sleep(60)
                     continue
 
+                def _extract_entity_uids(msg_obj: Any) -> list[int]:
+                    uids: list[int] = []
+                    for ent in getattr(msg_obj, "entities", None) or []:
+                        uid_val = getattr(ent, "user_id", None)
+                        if uid_val is not None:
+                            try:
+                                uids.append(int(uid_val))
+                            except Exception:
+                                pass
+                        url_val = str(getattr(ent, "url", "") or "")
+                        m_tg = re.search(r"tg://user\?id=(\d+)", url_val)
+                        if m_tg:
+                            uids.append(int(m_tg.group(1)))
+                    return list(dict.fromkeys(uids))
+
+                async def _dispatch_watched_group(event: Any) -> None:
+                    if owner_uid or self.on_group_message is None or not self.group_watch_ids:
+                        return
+                    ev_cid = getattr(event, "chat_id", None)
+                    if ev_cid is None or int(ev_cid) not in self.group_watch_ids:
+                        return
+                    ev_txt = getattr(event.message, "message", "") or getattr(event.message, "raw_text", "") or ""
+                    if not ev_txt.strip():
+                        return
+                    asyncio.create_task(self.on_group_message(int(ev_cid), ev_txt, _extract_entity_uids(event.message)))
+
+                @client.on(events.MessageEdited(incoming=True))
+                async def _on_edited_message(event: Any) -> None:
+                    try:
+                        await _dispatch_watched_group(event)
+                    except Exception as exc:
+                        logger.warning("[AUTO-OTP:%s] Error dispatch edited group msg: %s", label, exc)
+
                 @client.on(events.NewMessage(incoming=True))
                 async def _on_new_message(event: Any) -> None:
                     try:
+                        await _dispatch_watched_group(event)
                         cfg = load_otp_config(self.state_dir)
                         if not cfg.get("enabled", True):
                             return

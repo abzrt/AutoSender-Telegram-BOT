@@ -1344,6 +1344,93 @@ async def test_main_menu_sweeps_previous_private_chat_messages_only(tmp_path) ->
     bot_grp.delete_messages.assert_not_called()
 
 
+@pytest.mark.anyio
+async def test_ading_group_auto_assign_triggers_only_with_sn_ont(tmp_path) -> None:
+    from bot import (
+        ADING_AUTO_ASSIGN_GROUP_ID,
+        _ADING_AUTO_ASSIGN_DEDUP,
+        _handle_ading_auto_assign,
+        _match_ading_technician,
+        parse_ading_group_update,
+    )
+
+    _ADING_AUTO_ASSIGN_DEDUP.clear()
+
+    sample_done = (
+        "DONE\n"
+        "NO SC               : AOi42611300727444408c21c0\n"
+        "NO WONUM            : WO069479002\n"
+        "STO                 : NNK\n"
+        "STATUS ORDER        : STARTWORK\n"
+        "NO INTERNET         : 161502308363\n"
+        "NAMA PELANGGAN      : FLENTIANA SOMA\n"
+        "SN ONT              : ZTEGDF3AF928\n"
+        "NAMA TIM            : DANI (NNK)\n"
+        "STATUS              : DONE\n"
+    )
+    parsed = parse_ading_group_update(sample_done, entity_user_ids=[555001])
+    assert parsed is not None
+    assert parsed["queries"] == ["WO069479002", "AOi42611300727444408c21c0"]
+    assert parsed["sn_ont"] == "ZTEGDF3AF928"
+    assert parsed["sto"] == "NNK"
+    assert parsed["nama_tim"] == "DANI (NNK)"
+
+    # Tanpa SN ONT (masih "-") -> tidak boleh trigger
+    sample_no_sn = sample_done.replace("ZTEGDF3AF928", "-")
+    assert parse_ading_group_update(sample_no_sn) is None
+
+    # Pencocokan teknisi: via entity_user_ids dan via daftar Lensa Ops
+    ops_techs = [
+        {"value": "991122", "label": "991122 - AHMAD SYAHRIZAL RAMADHANI [PROVISIONING]"},
+        {"value": "993344", "label": "993344 - DANI PRATAMA [PROVISIONING]"},
+    ]
+    nik_uid, _ = _match_ading_technician(
+        "DANI (NNK)",
+        [555001],
+        {"555001": {"name": "Dani", "nik": "991122", "sto": "NNK", "division": "PROVISIONING"}},
+        ops_techs,
+        sto="NNK",
+    )
+    assert nik_uid == "991122"
+    nik_ops, _ = _match_ading_technician("DANI (NNK)", [], {}, ops_techs, sto="NNK")
+    assert nik_ops == "993344"
+
+    # End-to-end _handle_ading_auto_assign: assign sekali, lalu dedup pada panggilan kedua
+    cfg = BotConfig(bot_token="dummy", admin_ids={217411824}, schedules_file=tmp_path / "schedules.json")
+    fake_worker = SimpleNamespace(
+        search_order=AsyncMock(
+            return_value={
+                "query": "WO069479002",
+                "order": {"wonum": "WO069479002", "chief": "000000"},
+                "sto": "NNK",
+                "technicians": ops_techs,
+            }
+        ),
+        assign_order=AsyncMock(return_value={"response": "OK Assigned"}),
+    )
+    fake_bot = AsyncMock()
+    fake_app = SimpleNamespace(
+        bot=fake_bot,
+        bot_data={"config": cfg, "ops_worker": fake_worker, "extra_admins": set()},
+    )
+    ok1 = await _handle_ading_auto_assign(fake_app, ADING_AUTO_ASSIGN_GROUP_ID, sample_done)
+    assert ok1 is True
+    fake_worker.search_order.assert_awaited_once()
+    fake_worker.assign_order.assert_awaited_once()
+    assert fake_worker.assign_order.call_args.args[1] == "993344"
+    fake_bot.send_message.assert_awaited_once()
+
+    # Panggilan kedua untuk order yang sama -> ter-dedup, tidak assign ulang
+    ok2 = await _handle_ading_auto_assign(fake_app, ADING_AUTO_ASSIGN_GROUP_ID, sample_done)
+    assert ok2 is False
+    assert fake_worker.assign_order.await_count == 1
+
+    # Grup lain -> diabaikan
+    ok3 = await _handle_ading_auto_assign(fake_app, -100111222333, sample_done)
+    assert ok3 is False
+
+
+
 
 
 
