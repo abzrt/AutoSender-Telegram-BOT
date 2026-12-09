@@ -13,6 +13,7 @@ Alur API Lensa-Chat:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -109,6 +110,9 @@ class LensaOntWorker:
         self._last_measured_no: str = ""
         self._last_measured_at: float = 0.0
         self._last_measured_text: str = ""
+        self._blocked_cred_hash: str = ""
+        self._blocked_error: str = ""
+        self._load_blocked_state()
 
     def _get_lock(self) -> asyncio.Lock:
         lid = id(asyncio.get_running_loop())
@@ -144,6 +148,49 @@ class LensaOntWorker:
     def _cred_file(self) -> Path | None:
         return (self._state_dir / "lensa_credentials.json") if self._state_dir is not None else None
 
+    @staticmethod
+    def _cred_fingerprint(user: str, pwd: str) -> str:
+        return hashlib.sha256(f"{user}:{pwd}".encode("utf-8")).hexdigest()[:24]
+
+    def _load_blocked_state(self) -> None:
+        cf = self._cred_file()
+        if cf is None or not cf.exists():
+            return
+        try:
+            saved = json.loads(cf.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                self._blocked_cred_hash = str(saved.get("blocked_hash") or "").strip()
+                self._blocked_error = str(saved.get("blocked_error") or "").strip()
+        except Exception:
+            pass
+
+    def _persist_cred_json(self, updates: dict[str, Any]) -> None:
+        cf = self._cred_file()
+        if cf is None:
+            return
+        try:
+            data: dict[str, Any] = {}
+            if cf.exists():
+                loaded = json.loads(cf.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            data.update(updates)
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            cf.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _record_auth_failure(self, cred_hash: str, err_msg: str) -> None:
+        self._blocked_cred_hash = cred_hash
+        self._blocked_error = err_msg
+        self._persist_cred_json({"blocked_hash": cred_hash, "blocked_error": err_msg})
+
+    def _clear_auth_failure(self) -> None:
+        if self._blocked_cred_hash or self._blocked_error:
+            self._blocked_cred_hash = ""
+            self._blocked_error = ""
+            self._persist_cred_json({"blocked_hash": "", "blocked_error": ""})
+
     def set_credentials(self, password: str, username: str | None = None) -> tuple[str, str]:
         """Simpan password (dan opsional username/NIK) baru Lensa-Chat secara persisten & reset sesi aktif."""
         clean_pass = (password or "").strip()
@@ -166,21 +213,25 @@ class LensaOntWorker:
 
         os.environ["LENSA_USER"] = cur_user
         os.environ["LENSA_PASS"] = clean_pass
-        cf = self._cred_file()
-        if cf is not None:
-            cf.parent.mkdir(parents=True, exist_ok=True)
-            cf.write_text(json.dumps({"user": cur_user, "pass": clean_pass}, ensure_ascii=False), encoding="utf-8")
+        new_hash = self._cred_fingerprint(cur_user, clean_pass)
+        updates: dict[str, Any] = {"user": cur_user, "pass": clean_pass}
+        if new_hash != self._blocked_cred_hash:
+            self._blocked_cred_hash = ""
+            self._blocked_error = ""
+            updates["blocked_hash"] = ""
+            updates["blocked_error"] = ""
+        self._persist_cred_json(updates)
         self._user_token = ""
         self._chat_id = None
         return cur_user, clean_pass
 
     async def verify_login(self) -> str:
-        """Uji login Lensa-Chat dengan kredensial aktif saat ini dan kembalikan NIK jika sukses."""
+        """Uji login Lensa-Chat 1x secara manual dengan kredensial aktif saat ini dan kembalikan NIK jika sukses."""
         async with self._get_lock():
             client = self._get_client()
             self._user_token = ""
             self._chat_id = None
-            _, _, user = await self._login_and_resolve(client)
+            _, _, user = await self._login_and_resolve(client, allow_blocked_retry=True)
             return user
 
     def _credentials(self) -> tuple[str, str, str, str]:
@@ -205,8 +256,17 @@ class LensaOntWorker:
             )
         return user, pwd, ver, bot_uname
 
-    async def _login_and_resolve(self, client: httpx.AsyncClient) -> tuple[str, int, str]:
+    async def _login_and_resolve(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        allow_blocked_retry: bool = False,
+    ) -> tuple[str, int, str]:
         user, pwd, ver, bot_uname = self._credentials()
+        cred_hash = self._cred_fingerprint(user, pwd)
+        if not allow_blocked_retry and self._blocked_cred_hash and self._blocked_cred_hash == cred_hash:
+            cached_err = self._blocked_error or "Login Lensa-Chat gagal (ditahan agar akun tidak terkunci)."
+            raise RuntimeError(f"{cached_err} (Auto-login ditahan agar akun tidak terkunci — silakan ganti password.)")
 
         login_resp = await client.post(
             f"{LENSA_AUTH_BASE}/login",
@@ -216,7 +276,10 @@ class LensaOntWorker:
         login_data = login_resp.json()
         if not login_data.get("success") or not login_data.get("token"):
             msg = str(login_data.get("message") or "Login Lensa-Chat gagal.")
-            raise RuntimeError(f"Login Lensa-Chat gagal: {msg}")
+            err_text = f"Login Lensa-Chat gagal: {msg}"
+            self._record_auth_failure(cred_hash, err_text)
+            raise RuntimeError(err_text)
+        self._clear_auth_failure()
         jwt_token = str(login_data["token"]).strip()
 
         usr_resp = await client.get(

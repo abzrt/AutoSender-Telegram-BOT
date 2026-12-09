@@ -1500,6 +1500,36 @@ async def test_lensa_ont_auth_error_shows_change_password_and_updates_credential
     sent_status.edit_text.assert_awaited_once()
 
 
+@pytest.mark.anyio
+async def test_lensa_worker_circuit_breaker_prevents_login_spam_lockout(tmp_path, monkeypatch) -> None:
+    from lensa_worker import LensaOntWorker
+
+    monkeypatch.setenv("LENSA_USER", "18920473")
+    monkeypatch.setenv("LENSA_PASS", "wrongpass")
+
+    fake_resp = SimpleNamespace(
+        raise_for_status=lambda: None,
+        json=lambda: {"success": False, "message": "Password salah"},
+    )
+    fake_client = SimpleNamespace(post=AsyncMock(return_value=fake_resp))
+
+    w1 = LensaOntWorker(state_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="Password salah"):
+        await w1._login_and_resolve(fake_client)
+    assert fake_client.post.await_count == 1
+
+    # Percobaan otomatis kedua (dan bahkan setelah restart/instance baru) TIDAK boleh hit API /login lagi!
+    w2 = LensaOntWorker(state_dir=tmp_path)
+    with pytest.raises(RuntimeError, match="ditahan agar akun tidak terkunci"):
+        await w2._login_and_resolve(fake_client)
+    assert fake_client.post.await_count == 1
+
+    # Setelah ganti password baru yang berbeda -> circuit breaker terbuka
+    w2.set_credentials("PasswordBenarBaru")
+    assert w2._blocked_cred_hash == ""
+
+
+
 
 
 
