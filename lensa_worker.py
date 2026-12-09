@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -98,7 +100,8 @@ def format_ont_report_html(result: dict[str, Any], *, include_reboot: bool = Fal
 class LensaOntWorker:
     """Client async untuk Lensa-Chat IboosterDiagnosticBot."""
 
-    def __init__(self) -> None:
+    def __init__(self, state_dir: Path | None = None) -> None:
+        self._state_dir: Path | None = state_dir
         self._user_token: str = ""
         self._chat_id: int | None = None
         self._locks: dict[int, asyncio.Lock] = {}
@@ -138,9 +141,62 @@ class LensaOntWorker:
             logger.debug("[LENSA] Warmup skipped: %s", exc)
             return False
 
+    def _cred_file(self) -> Path | None:
+        return (self._state_dir / "lensa_credentials.json") if self._state_dir is not None else None
+
+    def set_credentials(self, password: str, username: str | None = None) -> tuple[str, str]:
+        """Simpan password (dan opsional username/NIK) baru Lensa-Chat secara persisten & reset sesi aktif."""
+        clean_pass = (password or "").strip()
+        if not clean_pass:
+            raise ValueError("Password baru tidak boleh kosong.")
+        cur_user = (username or "").strip()
+        if not cur_user:
+            cf = self._cred_file()
+            if cf is not None and cf.exists():
+                try:
+                    saved = json.loads(cf.read_text(encoding="utf-8"))
+                    if isinstance(saved, dict):
+                        cur_user = str(saved.get("user") or "").strip()
+                except Exception:
+                    pass
+        if not cur_user:
+            cur_user = os.getenv("LENSA_USER", "").strip()
+        if not cur_user:
+            raise ValueError("NIK/Username Lensa-Chat belum diatur. Gunakan format NIK|PASSWORD_BARU.")
+
+        os.environ["LENSA_USER"] = cur_user
+        os.environ["LENSA_PASS"] = clean_pass
+        cf = self._cred_file()
+        if cf is not None:
+            cf.parent.mkdir(parents=True, exist_ok=True)
+            cf.write_text(json.dumps({"user": cur_user, "pass": clean_pass}, ensure_ascii=False), encoding="utf-8")
+        self._user_token = ""
+        self._chat_id = None
+        return cur_user, clean_pass
+
+    async def verify_login(self) -> str:
+        """Uji login Lensa-Chat dengan kredensial aktif saat ini dan kembalikan NIK jika sukses."""
+        async with self._get_lock():
+            client = self._get_client()
+            self._user_token = ""
+            self._chat_id = None
+            _, _, user = await self._login_and_resolve(client)
+            return user
+
     def _credentials(self) -> tuple[str, str, str, str]:
         user = os.getenv("LENSA_USER", "").strip()
         pwd = os.getenv("LENSA_PASS", "").strip()
+        cf = self._cred_file()
+        if cf is not None and cf.exists():
+            try:
+                saved = json.loads(cf.read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    if str(saved.get("user") or "").strip():
+                        user = str(saved["user"]).strip()
+                    if str(saved.get("pass") or "").strip():
+                        pwd = str(saved["pass"]).strip()
+            except Exception:
+                pass
         ver = os.getenv("LENSA_APP_VERSION", DEFAULT_APP_VERSION).strip() or DEFAULT_APP_VERSION
         bot_uname = os.getenv("LENSA_BOT_USERNAME", DEFAULT_BOT_USERNAME).strip() or DEFAULT_BOT_USERNAME
         if not user or not pwd:

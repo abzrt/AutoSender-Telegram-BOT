@@ -1430,6 +1430,77 @@ async def test_ading_group_auto_assign_triggers_only_with_sn_ont(tmp_path) -> No
     assert ok3 is False
 
 
+@pytest.mark.anyio
+async def test_lensa_ont_auth_error_shows_change_password_and_updates_credentials(tmp_path, monkeypatch) -> None:
+    import asyncio
+    from telegram.ext import ConversationHandler
+    from bot import ONT_SET_PASS, _spawn_ont_task, ont_setpass_receive, ont_setpass_start
+    from lensa_worker import LensaOntWorker
+
+    monkeypatch.setenv("LENSA_USER", "97123456")
+    monkeypatch.setenv("LENSA_PASS", "oldpass")
+
+    # 1. set_credentials menyimpan persisten ke lensa_credentials.json & dipakai _credentials()
+    worker = LensaOntWorker(state_dir=tmp_path)
+    u, p = worker.set_credentials("newpass123")
+    assert (u, p) == ("97123456", "newpass123")
+    worker2 = LensaOntWorker(state_dir=tmp_path)
+    assert worker2._credentials()[:2] == ("97123456", "newpass123")
+
+    # 2. Saat login Lensa-Chat terkunci, _spawn_ont_task menampilkan tombol Ganti Password I-Booster
+    cfg = BotConfig(bot_token="dummy", admin_ids={217411824}, schedules_file=tmp_path / "schedules.json")
+    failing_worker = SimpleNamespace(
+        ukur_ont=AsyncMock(side_effect=RuntimeError("Login Lensa-Chat gagal: User anda sudah terkunci. Silahkan aktifkan kembali")),
+    )
+    status_msg = SimpleNamespace(edit_text=AsyncMock())
+    ctx = SimpleNamespace(
+        bot=AsyncMock(),
+        bot_data={"config": cfg, "lensa_worker": failing_worker, "extra_admins": set()},
+        user_data={},
+    )
+    _spawn_ont_task(ctx, 217411824, status_msg, "162505211098", do_reboot=False)
+    for _ in range(20):
+        if status_msg.edit_text.await_count >= 1:
+            break
+        await asyncio.sleep(0)
+    assert status_msg.edit_text.await_count == 1
+    markup = status_msg.edit_text.call_args.kwargs["reply_markup"]
+    cbs = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+    assert "prov:ont:setpass:162505211098" in cbs
+
+    # 3. Alur ont_setpass_start -> ont_setpass_receive menghapus pesan password & verifikasi login
+    q = SimpleNamespace(
+        data="prov:ont:setpass",
+        answer=AsyncMock(),
+        edit_message_text=AsyncMock(),
+    )
+    upd_start = SimpleNamespace(
+        callback_query=q,
+        effective_user=SimpleNamespace(id=217411824),
+        effective_chat=SimpleNamespace(id=217411824, type="private"),
+    )
+    st1 = await ont_setpass_start(upd_start, ctx)
+    assert st1 == ONT_SET_PASS
+
+    live_worker = LensaOntWorker(state_dir=tmp_path)
+    live_worker.verify_login = AsyncMock(return_value="99887766")  # type: ignore[method-assign]
+    ctx.bot_data["lensa_worker"] = live_worker
+    sent_status = SimpleNamespace(edit_text=AsyncMock())
+    ctx.bot.send_message = AsyncMock(return_value=sent_status)
+    pwd_msg = SimpleNamespace(text="99887766|SecretBaru!", delete=AsyncMock())
+    upd_recv = SimpleNamespace(
+        message=pwd_msg,
+        effective_user=SimpleNamespace(id=217411824),
+        effective_chat=SimpleNamespace(id=217411824, type="private"),
+    )
+    st2 = await ont_setpass_receive(upd_recv, ctx)
+    assert st2 == ConversationHandler.END
+    pwd_msg.delete.assert_awaited_once()
+    assert live_worker._credentials()[:2] == ("99887766", "SecretBaru!")
+    sent_status.edit_text.assert_awaited_once()
+
+
+
 
 
 

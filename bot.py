@@ -127,7 +127,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     OTP_LINK_CODE,
     OTP_LINK_2FA,
     PROVI_REKAP_ASK_RANGE,
-) = range(34)
+    ONT_SET_PASS,
+) = range(35)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -8743,7 +8744,8 @@ def _spawn_ont_task(
 ) -> None:
     """Jalankan Ukur / Restart ONT (IboosterDiagnosticBot) di background agar bot tetap responsif."""
     config: BotConfig | None = context.bot_data.get("config")
-    worker: LensaOntWorker = context.bot_data.setdefault("lensa_worker", LensaOntWorker())
+    lensa_dir = config.schedules_file.parent if config is not None else None
+    worker: LensaOntWorker = context.bot_data.setdefault("lensa_worker", LensaOntWorker(state_dir=lensa_dir))
 
     async def _run_ont() -> None:
         try:
@@ -8781,14 +8783,22 @@ def _spawn_ont_task(
                 f"(<code>{html.escape(no_internet)}</code>):\n<code>{html.escape(str(exc))}</code>"
             )
             is_tech_chat = bool(config and _is_tech_chat(chat_id, config, context.bot_data))
-            err_rows = (
-                [[InlineKeyboardButton("⬅️ Menu Teknisi", callback_data="menu:home")]]
+            err_low = str(exc).lower()
+            is_auth_err = any(
+                kw in err_low
+                for kw in ("login lensa-chat", "kredensial lensa-chat", "terkunci", "password", "unauthorized", "401")
+            )
+            err_rows: list[list[InlineKeyboardButton]] = []
+            if not is_tech_chat and is_auth_err:
+                err_rows.append(
+                    [InlineKeyboardButton("🔑 Ganti Password I-Booster", callback_data=f"prov:ont:setpass:{no_internet}")]
+                )
+            err_rows.append(
+                [InlineKeyboardButton("⬅️ Menu Teknisi", callback_data="menu:home")]
                 if is_tech_chat
                 else [
-                    [
-                        InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
-                        InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
-                    ]
+                    InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
+                    InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
                 ]
             )
             try:
@@ -8801,6 +8811,111 @@ def _spawn_ont_task(
                 await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
 
     asyncio.create_task(_run_ont())
+
+
+async def ont_setpass_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Mulai alur ganti password (atau NIK|password) akun I-Booster / Lensa-Chat (khusus Admin)."""
+    query = update.callback_query
+    if not query or not query.data:
+        return ConversationHandler.END
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await query.answer("Khusus Admin.", show_alert=True)
+        return ConversationHandler.END
+    await query.answer()
+
+    parts = query.data.split(":")
+    retry_no = parts[3].strip() if len(parts) >= 4 and parts[3].strip().isdigit() else ""
+    context.user_data["ont_setpass_retry_no"] = retry_no
+    await query.edit_message_text(
+        "<b>🔑 Ganti Password I-Booster (Lensa-Chat)</b>\n\n"
+        "Silakan ketik <b>Password Baru</b> untuk akun Lensa-Chat.\n"
+        "Jika sekaligus ganti akun/NIK, ketik format: <code>NIK|PASSWORD_BARU</code>\n\n"
+        "<i>Pesan password Anda akan langsung dihapus otomatis demi keamanan.</i>",
+        parse_mode="HTML",
+        reply_markup=build_cancel_keyboard(),
+    )
+    return ONT_SET_PASS
+
+
+async def ont_setpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Simpan password baru Lensa-Chat & langsung uji login."""
+    if not update.message or not update.message.text or not update.effective_chat:
+        return ONT_SET_PASS
+    config: BotConfig = context.bot_data["config"]
+    if not is_admin(update, config, context.bot_data):
+        await deny_access(update)
+        return ConversationHandler.END
+
+    raw_input = update.message.text.strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    new_user: str | None = None
+    new_pass = raw_input
+    if "|" in raw_input:
+        u_part, p_part = raw_input.split("|", 1)
+        new_user = u_part.strip() or None
+        new_pass = p_part.strip()
+
+    worker: LensaOntWorker = context.bot_data.setdefault(
+        "lensa_worker", LensaOntWorker(state_dir=config.schedules_file.parent)
+    )
+    try:
+        saved_user, _ = worker.set_credentials(new_pass, new_user)
+    except ValueError as exc:
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=f"⚠️ {html.escape(str(exc))}\n\nSilakan ketik ulang password baru:",
+            parse_mode="HTML",
+            reply_markup=build_cancel_keyboard(),
+        )
+        return ONT_SET_PASS
+
+    status_msg = await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text=f"⏳ <b>Menguji login Lensa-Chat</b> untuk NIK <code>{html.escape(saved_user)}</code>...",
+        parse_mode="HTML",
+    )
+    try:
+        verified_user = await worker.verify_login()
+    except Exception as exc:
+        await status_msg.edit_text(
+            f"❌ <b>Login masih gagal</b> untuk NIK <code>{html.escape(saved_user)}</code>:\n"
+            f"<code>{html.escape(str(exc))}</code>\n\n"
+            "Silakan ketik ulang <b>Password Baru</b> (atau <code>NIK|PASSWORD_BARU</code>), atau klik Batal:",
+            parse_mode="HTML",
+            reply_markup=build_cancel_keyboard(),
+        )
+        return ONT_SET_PASS
+
+    retry_no = str(context.user_data.pop("ont_setpass_retry_no", "") or "").strip()
+    if retry_no:
+        await status_msg.edit_text(
+            f"✅ <b>Password I-Booster berhasil diperbarui!</b> (NIK: <code>{html.escape(verified_user)}</code>)\n"
+            f"⏳ Melanjutkan ukur ONT <code>{html.escape(retry_no)}</code>...",
+            parse_mode="HTML",
+        )
+        _spawn_ont_task(context, update.effective_chat.id, status_msg, retry_no, do_reboot=False)
+        return ConversationHandler.END
+
+    await status_msg.edit_text(
+        f"✅ <b>Password I-Booster berhasil diperbarui &amp; login sukses!</b>\n"
+        f"🪪 NIK aktif: <code>{html.escape(verified_user)}</code>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
+                [
+                    InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
+                    InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                ],
+            ]
+        ),
+    )
+    return ConversationHandler.END
 
 
 async def ont_ask_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -10542,7 +10657,7 @@ async def chk_receive_order(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 async def post_init(application: Application) -> None:
     config: BotConfig = application.bot_data["config"]
     application.bot_data["wfm_worker"] = WfmFlowWorker(config.schedules_file.parent)
-    application.bot_data["lensa_worker"] = LensaOntWorker()
+    application.bot_data["lensa_worker"] = LensaOntWorker(state_dir=config.schedules_file.parent)
     application.bot_data["ops_worker"] = OpsAssignWorker(config.schedules_file.parent)
     t_lensa = asyncio.create_task(application.bot_data["lensa_worker"].warmup())
 
@@ -10805,6 +10920,7 @@ def main() -> None:
             CallbackQueryHandler(restore_start, pattern=r"^backup:restore$"),
             CommandHandler("restore", restore_start),
             CallbackQueryHandler(ont_ask_start, pattern=r"^prov:ont:(restart|ukur)$"),
+            CallbackQueryHandler(ont_setpass_start, pattern=r"^prov:ont:setpass(?::\d+)?$"),
             CommandHandler(["restartont", "rebootont"], cmd_restartont),
             CommandHandler(["ukuront", "ukur", "ont"], cmd_ukuront),
             CallbackQueryHandler(ops_assign_start, pattern=r"^ops:(?:assign|addwo):(prov|assur)$"),
@@ -10910,6 +11026,9 @@ def main() -> None:
             ONT_ASK_NUMBER: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, ont_receive_number),
             ],
+            ONT_SET_PASS: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, ont_setpass_receive),
+            ],
             OPS_ASK_QUERY: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, ops_receive_query),
             ],
@@ -10964,7 +11083,7 @@ def main() -> None:
             CommandHandler(["start", "help", "menu"], wiz_fallback_menu),
             CallbackQueryHandler(
                 wiz_fallback_callback,
-                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:(?:ont:(?:restart|ukur)|rekap_xlsx:custom)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|addwo:|status:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:(?:add|otplink)$)tech:|(?!techreg:)techreg:)",
+                pattern=r"^(menu:|job:|admin:del:|tgtdel:|tgtrefresh|presetdel:|(?!prov:(?:ont:(?:restart|ukur|setpass(?::\d+)?)|rekap_xlsx:custom)$)prov:|assur:|ading:|editdiv:|(?!ops:(?:assign:|addwo:|status:|filter$|reason$))ops:|(?!chk:add:)chk:|(?!tech:(?:add|otplink)$)tech:|(?!techreg:)techreg:)",
             ),
         ],
         allow_reentry=True,
