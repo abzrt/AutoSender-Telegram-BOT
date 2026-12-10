@@ -7054,7 +7054,9 @@ async def _handle_ading_auto_assign(
 
     parsed = parse_ading_group_update(text, entity_user_ids=entity_user_ids)
     if not parsed:
+        logger.debug("[ADING-AUTOASSIGN] Pesan grup %s dilewati (SN ONT belum terisi / bukan format order).", chat_id)
         return False
+    logger.info("[ADING-AUTOASSIGN] Terdeteksi order=%s sn_ont=%s tim=%s", parsed["queries"], parsed["sn_ont"], parsed["nama_tim"])
 
     dedup_key = parsed["queries"][0].upper()
     now_ts = datetime.now(config.tzinfo).timestamp()

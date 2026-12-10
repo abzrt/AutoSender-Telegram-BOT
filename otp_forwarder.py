@@ -376,6 +376,18 @@ class AutoOtpForwarder:
                     await asyncio.sleep(60)
                     continue
 
+                if not owner_uid and self.group_watch_ids:
+                    try:
+                        dialogs = await client.get_dialogs(limit=250)
+                        found_ids = {int(d.id): (d.name or str(d.id)) for d in dialogs if getattr(d, "id", None) is not None}
+                        for wid in sorted(self.group_watch_ids):
+                            if wid in found_ids:
+                                logger.info("[ADING-WATCH] Grup terpantau aktif: %s (%s)", found_ids[wid], wid)
+                            else:
+                                logger.warning("[ADING-WATCH] Grup %s belum ditemukan di daftar chat akun Telethon!", wid)
+                    except Exception as exc:
+                        logger.warning("[ADING-WATCH] Gagal muat daftar dialog Telethon: %s", exc)
+
                 def _extract_entity_uids(msg_obj: Any) -> list[int]:
                     uids: list[int] = []
                     for ent in getattr(msg_obj, "entities", None) or []:
@@ -395,24 +407,38 @@ class AutoOtpForwarder:
                     if owner_uid or self.on_group_message is None or not self.group_watch_ids:
                         return
                     ev_cid = getattr(event, "chat_id", None)
-                    if ev_cid is None or int(ev_cid) not in self.group_watch_ids:
+                    if ev_cid is None:
+                        try:
+                            from telethon import utils as tl_utils
+                            ev_cid = tl_utils.get_peer_id(event.message.peer_id)
+                        except Exception:
+                            return
+                    if int(ev_cid) not in self.group_watch_ids:
                         return
                     ev_txt = getattr(event.message, "message", "") or getattr(event.message, "raw_text", "") or ""
                     if not ev_txt.strip():
                         return
+                    logger.info("[ADING-WATCH] Pesan masuk/edit di grup %s (len=%d)", int(ev_cid), len(ev_txt))
                     asyncio.create_task(self.on_group_message(int(ev_cid), ev_txt, _extract_entity_uids(event.message)))
 
-                @client.on(events.MessageEdited(incoming=True))
-                async def _on_edited_message(event: Any) -> None:
-                    try:
-                        await _dispatch_watched_group(event)
-                    except Exception as exc:
-                        logger.warning("[AUTO-OTP:%s] Error dispatch edited group msg: %s", label, exc)
+                if not owner_uid and self.group_watch_ids:
+                    @client.on(events.NewMessage())
+                    async def _on_watched_group_new(event: Any) -> None:
+                        try:
+                            await _dispatch_watched_group(event)
+                        except Exception as exc:
+                            logger.warning("[ADING-WATCH] Error dispatch new group msg: %s", exc)
+
+                    @client.on(events.MessageEdited())
+                    async def _on_watched_group_edited(event: Any) -> None:
+                        try:
+                            await _dispatch_watched_group(event)
+                        except Exception as exc:
+                            logger.warning("[ADING-WATCH] Error dispatch edited group msg: %s", exc)
 
                 @client.on(events.NewMessage(incoming=True))
                 async def _on_new_message(event: Any) -> None:
                     try:
-                        await _dispatch_watched_group(event)
                         cfg = load_otp_config(self.state_dir)
                         if not cfg.get("enabled", True):
                             return
