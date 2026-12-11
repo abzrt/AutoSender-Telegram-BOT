@@ -6983,11 +6983,29 @@ def _match_ading_technician(
 
     clean_tim = re.sub(r"\([^)]*\)", " ", nama_tim or "").strip().upper()
     clean_tim = re.sub(r"[^A-Z0-9\s]", " ", clean_tim)
-    tokens = [tok for tok in clean_tim.split() if len(tok) >= 2]
+    clean_tim = re.sub(r"\s+", " ", clean_tim).strip()
+    _ading_tim_aliases = {
+        "DANI": "AHMAD SYAHRIZAL RAMADHANI",
+        "DHANI": "AHMAD SYAHRIZAL RAMADHANI",
+        "RISQI": "MUHAMMAD RISQI",
+        "ANJELO": "ANJELLO",
+        "RAJAB": "ANDI MUHAMMAD RAJAB",
+        "NAZAR": "MUHAMMAD NAZAR ALFATH",
+        "ALIF": "ALIF JUNAIDI",
+    }
+    resolved_tim = _ading_tim_aliases.get(clean_tim, clean_tim)
+    tokens = [tok for tok in resolved_tim.split() if len(tok) >= 2]
     if not tokens:
         return "", ""
 
-    # 2. Cocokkan nama bersih ke tech_users.json (prioritaskan STO & PROVISIONING)
+    def _words_match(words: set[str]) -> bool:
+        if all(tok in words for tok in tokens):
+            return True
+        if resolved_tim != clean_tim and len(tokens) >= 2 and len(set(tokens) & words) >= 2:
+            return True
+        return False
+
+    # 2. Cocokkan nama bersih ke tech_users.json (whole-word ketat; prioritaskan STO & PROVISIONING)
     tu_matches: list[tuple[int, str, str]] = []
     for _uid, info in (tech_users or {}).items():
         if not isinstance(info, dict):
@@ -6997,7 +7015,7 @@ def _match_ading_technician(
         if not nik or not t_name.strip():
             continue
         t_words = set(t_name.split())
-        if all(tok in t_words for tok in tokens) or (len(tokens) == 1 and tokens[0] in t_name):
+        if _words_match(t_words):
             score = 0
             if sto and str(info.get("sto") or "").strip().upper() == sto.upper():
                 score += 10
@@ -7010,7 +7028,7 @@ def _match_ading_technician(
         tu_matches.sort(key=lambda x: x[0], reverse=True)
         return tu_matches[0][1], tu_matches[0][2]
 
-    # 3. Cocokkan langsung ke daftar teknisi Lensa Ops (value=NIK, label="NIK - NAMA ...")
+    # 3. Cocokkan langsung ke daftar teknisi Lensa Ops (whole-word ketat, tanpa substring parsial)
     ops_matches: list[tuple[int, str, str]] = []
     for t in ops_technicians:
         nik = str(t.get("value") or "").strip()
@@ -7019,7 +7037,7 @@ def _match_ading_technician(
         lbl_words = set(lbl_up.split())
         if not nik:
             continue
-        if all(tok in lbl_words for tok in tokens) or (len(tokens) == 1 and len(tokens[0]) >= 4 and tokens[0] in lbl_up):
+        if _words_match(lbl_words):
             score = 0
             if all(tok in lbl_words for tok in tokens):
                 score += 10

@@ -1379,10 +1379,10 @@ async def test_ading_group_auto_assign_triggers_only_with_sn_ont(tmp_path) -> No
     sample_no_sn = sample_done.replace("ZTEGDF3AF928", "-")
     assert parse_ading_group_update(sample_no_sn) is None
 
-    # Pencocokan teknisi: via entity_user_ids dan via daftar Lensa Ops
+    # Pencocokan teknisi: via entity_user_ids dan via daftar Lensa Ops (DANI -> AHMAD SYAHRIZAL RAMADHANI, bukan ADIOS RAMADANI)
     ops_techs = [
-        {"value": "991122", "label": "991122 - AHMAD SYAHRIZAL RAMADHANI [PROVISIONING]"},
-        {"value": "993344", "label": "993344 - DANI PRATAMA [PROVISIONING]"},
+        {"value": "22990045", "label": "ADIOS RAMADANI - 22990045 [NNK/SNY/PROVISIONING]"},
+        {"value": "991122", "label": "AHMAD SYAHRIZAL RAMADHANI - 991122 [NNK/PROVISIONING]"},
     ]
     nik_uid, _ = _match_ading_technician(
         "DANI (NNK)",
@@ -1393,7 +1393,7 @@ async def test_ading_group_auto_assign_triggers_only_with_sn_ont(tmp_path) -> No
     )
     assert nik_uid == "991122"
     nik_ops, _ = _match_ading_technician("DANI (NNK)", [], {}, ops_techs, sto="NNK")
-    assert nik_ops == "993344"
+    assert nik_ops == "991122"
 
     # End-to-end _handle_ading_auto_assign: assign sekali, lalu dedup pada panggilan kedua
     cfg = BotConfig(bot_token="dummy", admin_ids={217411824}, schedules_file=tmp_path / "schedules.json")
@@ -1417,7 +1417,7 @@ async def test_ading_group_auto_assign_triggers_only_with_sn_ont(tmp_path) -> No
     assert ok1 is True
     fake_worker.search_order.assert_awaited_once()
     fake_worker.assign_order.assert_awaited_once()
-    assert fake_worker.assign_order.call_args.args[1] == "993344"
+    assert fake_worker.assign_order.call_args.args[1] == "991122"
     fake_bot.send_message.assert_awaited_once()
 
     # Panggilan kedua untuk order yang sama -> ter-dedup, tidak assign ulang
