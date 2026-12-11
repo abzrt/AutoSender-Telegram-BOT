@@ -6988,9 +6988,11 @@ def _match_ading_technician(
         "DANI": "AHMAD SYAHRIZAL RAMADHANI",
         "DHANI": "AHMAD SYAHRIZAL RAMADHANI",
         "RISQI": "MUHAMMAD RISQI",
-        "ANJELO": "ANJELLO",
+        "RIZQI": "MUHAMMAD RISQI",
+        "ANJELO": "ANJELO MARTIN WEO",
+        "ANJELLO": "ANJELO MARTIN WEO",
         "RAJAB": "ANDI MUHAMMAD RAJAB",
-        "NAZAR": "MUHAMMAD NAZAR ALFATH",
+        "NAZAR": "MUH NAZAR ALFATH",
         "ALIF": "ALIF JUNAIDI",
     }
     resolved_tim = _ading_tim_aliases.get(clean_tim, clean_tim)
