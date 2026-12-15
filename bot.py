@@ -5260,7 +5260,10 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 reply_markup=InlineKeyboardMarkup(
                     [
                         [
-                            InlineKeyboardButton("✅ Assign / Reassign (Assign)", callback_data="ops:confirm:Assign"),
+                            InlineKeyboardButton(
+                                "✅ Assign / Reassign (WO tidak bisa di pickup)",
+                                callback_data="ops:confirm:Lain-lain: WO tidak bisa di pickup",
+                            ),
                         ],
                         [
                             InlineKeyboardButton("✍️ Ketik Alasan Lain", callback_data="ops:reason"),
@@ -5282,7 +5285,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     reply_markup=build_back_menu_keyboard(),
                 )
                 return
-            reason_text = data.split(":", 2)[2].strip() or "Assign"
+            reason_text = data.split(":", 2)[2].strip() or "Lain-lain: WO tidak bisa di pickup"
             await query.edit_message_text(
                 f"⏳ <b>Menugaskan</b> <code>{html.escape(str(sess.get('query') or ''))}</code> "
                 f"ke <b>{html.escape(chosen['label'])}</b>\n"
@@ -7164,7 +7167,7 @@ async def _handle_ading_auto_assign(
         return True
 
     try:
-        res = await worker.assign_order(order_data, tech_nik, _notify_admins, reason="Auto Assign ADING")
+        res = await worker.assign_order(order_data, tech_nik, _notify_admins, reason="Lain-lain: WO tidak bisa di pickup")
     except Exception as exc:
         _ADING_AUTO_ASSIGN_DEDUP.pop(dedup_key, None)
         logger.warning("[ADING-AUTOASSIGN] Gagal assign %s ke %s (%s): %s", used_query, tech_label, tech_nik, exc)
@@ -9463,7 +9466,7 @@ def _spawn_ops_assign_task(
     tech_label: str,
     *,
     origin: str = "prov",
-    reason: str = "Assign",
+    reason: str = "Lain-lain: WO tidak bisa di pickup",
 ) -> None:
     """Jalankan Assign / Reassign Lensa Ops (Lensa Core w_dispatch_list / fallback reassign-manual) di background."""
     config: BotConfig = context.bot_data["config"]
@@ -9476,7 +9479,8 @@ def _spawn_ops_assign_task(
         is_tech_chat = _is_tech_chat(chat_id, config, context.bot_data)
         back_cb = "menu:home" if is_tech_chat else ("menu:assurance" if origin == "assur" else "menu:provisioning")
         back_lbl = "⬅️ Menu Teknisi" if is_tech_chat else ("⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning")
-        clean_reason = (reason or "Assign").strip()[:500] or "Assign"
+        raw_reason = (reason or "").strip()
+        clean_reason = (raw_reason if len(raw_reason) >= 15 else "Lain-lain: WO tidak bisa di pickup")[:500]
         try:
             res = await worker.assign_order(order_data, tech_nik, _notify_otp, reason=clean_reason)
             cust_val = str(
@@ -9694,7 +9698,7 @@ async def ops_reason_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         "✍️ <b>Alasan Reassign (Lensa Ops)</b>\n\n"
         f"📋 Order: <code>{html.escape(str(sess.get('query') or ''))}</code>\n"
         f"👷 Teknisi: <b>{html.escape(chosen['label'])}</b>\n\n"
-        "Silakan ketik <b>Alasan Reassign</b> (maks. 500 karakter, misal: <code>ganti</code>):",
+        "Silakan ketik <b>Alasan Reassign</b> (kategori <b>Lain-lain</b>, minimal <b>15 karakter</b>, maks. 489 karakter, contoh: <code>WO tidak bisa di pickup</code>):",
         parse_mode="HTML",
         reply_markup=build_cancel_keyboard(),
     )
@@ -9718,10 +9722,15 @@ async def ops_receive_reason(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return ConversationHandler.END
 
-    reason_text = update.message.text.strip()[:500]
-    if not reason_text:
-        await update.message.reply_text("Alasan reassign tidak boleh kosong. Ketik alasan Anda:")
+    raw_input = update.message.text.strip()[:489]
+    if len(raw_input) < 15:
+        await update.message.reply_text(
+            f"Alasan reassign minimal 15 karakter (saat ini {len(raw_input)} karakter). "
+            "Contoh: WO tidak bisa di pickup"
+        )
         return OPS_ASK_REASON
+    reason_text = raw_input if raw_input.lower().startswith("lain-lain:") else f"Lain-lain: {raw_input}"
+    reason_text = reason_text[:500]
 
     status_msg = await update.message.reply_html(
         f"⏳ <b>Menugaskan</b> <code>{html.escape(str(sess.get('query') or ''))}</code> "

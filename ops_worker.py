@@ -838,13 +838,16 @@ class OpsAssignWorker:
         tech_nik: str,
         notify_otp_cb: Callable[[str], Awaitable[None]] | None = None,
         *,
-        reason: str = "Assign",
+        reason: str = "Lain-lain: WO tidak bisa di pickup",
     ) -> dict[str, Any]:
         """Eksekusi Assign / Reassign ke teknisi pilihan via Lensa Core (WO Fulfillment/Assurance) atau reassign-manual."""
         clean_nik = (tech_nik or "").strip()
         if not order_data or not clean_nik:
             raise ValueError("Data order dan NIK teknisi wajib diisi.")
-        clean_reason = (reason or "Assign").strip()[:500] or "Assign"
+        raw_reason = (reason or "").strip()
+        if len(raw_reason) < 15:
+            raw_reason = "Lain-lain: WO tidak bisa di pickup"
+        clean_reason = raw_reason[:500]
 
         async with self._get_lock():
             client = self._get_client()
