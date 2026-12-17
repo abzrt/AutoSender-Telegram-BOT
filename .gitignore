@@ -18,3 +18,5 @@ __pycache__/
 Thumbs.db
 
 .oss_bridge_state/
+data/
+bin/

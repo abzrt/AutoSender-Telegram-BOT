@@ -6353,7 +6353,7 @@ def start_ading_http_bridge(application: Application, loop: asyncio.AbstractEven
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Ading-Key")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Ading-Key, ngrok-skip-browser-warning")
             self.end_headers()
 
         def do_GET(self) -> None:
