@@ -4576,6 +4576,7 @@ async def send_backup_files(chat_id: int, bot: Bot, config: BotConfig) -> int:
         config.resolved_groups_file,
         config.resolved_admins_file,
         config.resolved_presets_file,
+        config.schedules_file.parent / "tech_access.json",
     ]
     sent = 0
     for fpath in files:
@@ -4595,10 +4596,10 @@ def restore_backup_file(
 ) -> str:
     """Validasi dan pulihkan satu file backup JSON (schedules/groups/admins/presets)."""
     clean_name = Path(filename).name.lower()
-    allowed = {"schedules.json", "groups.json", "admins.json", "presets.json"}
+    allowed = {"schedules.json", "groups.json", "admins.json", "presets.json", "tech_access.json"}
     if clean_name not in allowed:
         raise ValueError(
-            f"Nama file '{filename}' tidak didukung. Upload salah satu: schedules.json, groups.json, admins.json, atau presets.json."
+            f"Nama file '{filename}' tidak didukung. Upload salah satu: schedules.json, groups.json, admins.json, presets.json, atau tech_access.json."
         )
 
     try:
@@ -4648,6 +4649,17 @@ def restore_backup_file(
         save_extra_admins(config.resolved_admins_file, restored_admins)
         bot_data["extra_admins"] = restored_admins
         return f"admins.json dipulihkan ({len(restored_admins)} admin tambahan)."
+
+    if clean_name == "tech_access.json":
+        if not isinstance(parsed, dict):
+            raise ValueError("Format tech_access.json harus berupa JSON object.")
+        cleaned_techs = {
+            str(k).strip(): v
+            for k, v in parsed.items()
+            if str(k).strip().isdigit() and isinstance(v, dict)
+        }
+        save_tech_users(config.schedules_file.parent, cleaned_techs)
+        return f"tech_access.json dipulihkan ({len(cleaned_techs)} teknisi)."
 
     if not isinstance(parsed, dict):
         raise ValueError("Format presets.json harus berupa JSON object.")
