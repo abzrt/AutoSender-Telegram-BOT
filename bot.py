@@ -273,7 +273,10 @@ def build_provisioning_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("📱 ADING Mobile & Web (Auto-Dispatch)", callback_data="menu:ading")],
-            [InlineKeyboardButton("👷 Assign WO / AO / SC (Lensa Ops)", callback_data="ops:assign:prov")],
+            [
+                InlineKeyboardButton("👷 Assign WO / AO / SC (Lensa Ops)", callback_data="ops:assign:prov"),
+                InlineKeyboardButton("📜 Riwayat Assign", callback_data="ops:history:prov:all:0"),
+            ],
             [InlineKeyboardButton("🔍 Cek Status Order (WO/AO/SC)", callback_data="ops:status:prov")],
             [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:provisioning:0")],
             [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
@@ -343,7 +346,10 @@ def build_assurance_menu_keyboard(show_oss_ctrl: bool = False) -> InlineKeyboard
     rows = [
         [InlineKeyboardButton("📊 List Closing Tiket", callback_data="assur:closing")],
         [InlineKeyboardButton("✅ Checklist Hasil Pekerjaan", callback_data="chk:list:assurance:0")],
-        [InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur")],
+        [
+            InlineKeyboardButton("👷 Assign INC (Lensa Ops)", callback_data="ops:assign:assur"),
+            InlineKeyboardButton("📜 Riwayat Assign", callback_data="ops:history:assur:all:0"),
+        ],
         [InlineKeyboardButton("➕ Add WO (Lensa Ops)", callback_data="ops:addwo:assur")],
         [InlineKeyboardButton("🔍 Cek Status Tiket (INC)", callback_data="ops:status:assur")],
     ]
@@ -5274,6 +5280,27 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             )
         return
 
+    if data.startswith("ops:history:"):
+        parts = data.split(":")
+        origin = parts[2] if len(parts) >= 3 and parts[2] in ("prov", "assur") else "prov"
+        f_mode = parts[3] if len(parts) >= 4 and parts[3] in ("all", "ok", "fail") else "all"
+        try:
+            page_i = max(0, int(parts[4])) if len(parts) >= 5 else 0
+        except ValueError:
+            page_i = 0
+        hist_html, hist_kb = format_ops_assign_history_view(
+            config.schedules_file.parent,
+            filter_mode=f_mode,
+            origin=origin,
+            page=page_i,
+        )
+        try:
+            await query.edit_message_text(hist_html, parse_mode="HTML", reply_markup=hist_kb)
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                raise
+        return
+
     if data.startswith("ops:confirm:"):
         chat = update.effective_chat
         if chat:
@@ -6881,6 +6908,131 @@ async def replace_previous_wo_messages(
         return deleted
 
 
+def load_ops_assign_history(state_dir: Path) -> list[dict[str, Any]]:
+    """Muat daftar riwayat assign Lensa Ops (berhasil, skip, maupun gagal)."""
+    path = state_dir / "ops_assign_history.json"
+    if not path.exists():
+        return []
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+            return [x for x in loaded if isinstance(x, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def record_ops_assign_history(
+    state_dir: Path,
+    tz: Any,
+    *,
+    order: str,
+    tech: str = "",
+    nik: str = "",
+    sto: str = "",
+    status: str = "ok",
+    source: str = "Manual",
+    detail: str = "",
+    customer: str = "",
+) -> None:
+    """Catat setiap percobaan assign ke teknisi (ok / skip / fail) ke ops_assign_history.json."""
+    items = load_ops_assign_history(state_dir)
+    items.insert(
+        0,
+        {
+            "time": datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S"),
+            "order": str(order or "-").strip(),
+            "sto": str(sto or "").strip().upper(),
+            "tech": str(tech or "-").strip(),
+            "nik": str(nik or "").strip(),
+            "customer": str(customer or "").strip()[:60],
+            "status": status if status in ("ok", "skip", "fail") else "ok",
+            "source": str(source or "Manual").strip(),
+            "detail": str(detail or "").strip()[:180],
+        },
+    )
+    path = state_dir / "ops_assign_history.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(items[:150], ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Gagal menyimpan ops_assign_history.json: %s", exc)
+
+
+def format_ops_assign_history_view(
+    state_dir: Path,
+    *,
+    filter_mode: str = "all",
+    origin: str = "prov",
+    page: int = 0,
+    page_size: int = 12,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Susun tampilan daftar riwayat assign teknisi (berhasil, skip, gagal) dengan filter & pagination."""
+    all_items = load_ops_assign_history(state_dir)
+    ok_cnt = sum(1 for x in all_items if x.get("status") == "ok")
+    skip_cnt = sum(1 for x in all_items if x.get("status") == "skip")
+    fail_cnt = sum(1 for x in all_items if x.get("status") == "fail")
+
+    if filter_mode == "ok":
+        filtered = [x for x in all_items if x.get("status") in ("ok", "skip")]
+        mode_lbl = "✅ Berhasil / Sudah Assign"
+    elif filter_mode == "fail":
+        filtered = [x for x in all_items if x.get("status") == "fail"]
+        mode_lbl = "❌ Gagal"
+    else:
+        filtered = all_items
+        mode_lbl = "📋 Semua"
+
+    total_pages = max(1, (len(filtered) + page_size - 1) // page_size)
+    cur_page = max(0, min(page, total_pages - 1))
+    chunk = filtered[cur_page * page_size : (cur_page + 1) * page_size]
+
+    lines = [
+        "<b>📜 Riwayat Assign Teknisi (Lensa Ops)</b>",
+        f"Filter: <b>{mode_lbl}</b> (Hal {cur_page + 1}/{total_pages})",
+        f"Total: <b>{len(all_items)}</b> | ✅ <b>{ok_cnt}</b> | ⏭️ <b>{skip_cnt}</b> | ❌ <b>{fail_cnt}</b>\n",
+    ]
+    if not chunk:
+        lines.append("<i>Belum ada riwayat assign pada filter ini.</i>")
+    else:
+        start_no = cur_page * page_size + 1
+        for idx, it in enumerate(chunk, start=start_no):
+            st = str(it.get("status") or "ok")
+            icon = "✅" if st == "ok" else ("⏭️" if st == "skip" else "❌")
+            tm = str(it.get("time") or "")[5:16]  # MM-DD HH:MM
+            order_no = html.escape(str(it.get("order") or "-"))
+            tech_nm = html.escape(str(it.get("tech") or "-").split(" [")[0][:32])
+            src = html.escape(str(it.get("source") or "Manual"))
+            lines.append(f"{idx}. {icon} <code>{tm}</code> | <code>{order_no}</code> → <b>{tech_nm}</b> <i>({src})</i>")
+            det = str(it.get("detail") or "").strip()
+            if st == "fail" and det:
+                lines.append(f"   └ <i>{html.escape(det[:100])}</i>")
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("📋 Semua" + (" •" if filter_mode == "all" else ""), callback_data=f"ops:history:{origin}:all:0"),
+            InlineKeyboardButton("✅ Berhasil" + (" •" if filter_mode == "ok" else ""), callback_data=f"ops:history:{origin}:ok:0"),
+            InlineKeyboardButton("❌ Gagal" + (" •" if filter_mode == "fail" else ""), callback_data=f"ops:history:{origin}:fail:0"),
+        ]
+    ]
+    nav: list[InlineKeyboardButton] = []
+    if cur_page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"ops:history:{origin}:{filter_mode}:{cur_page - 1}"))
+    nav.append(InlineKeyboardButton("🔄 Refresh", callback_data=f"ops:history:{origin}:{filter_mode}:{cur_page}"))
+    if cur_page + 1 < total_pages:
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"ops:history:{origin}:{filter_mode}:{cur_page + 1}"))
+    rows.append(nav)
+    back_cb = "menu:assurance" if origin == "assur" else "menu:provisioning"
+    back_lbl = "⬅️ Kembali ke Assurance" if origin == "assur" else "⬅️ Kembali ke Provisioning"
+    rows.append(
+        [
+            InlineKeyboardButton(back_lbl, callback_data=back_cb),
+            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
 # ==================== AUTO-ASSIGN GRUP ADING - NUNUKAN ====================
 
 
@@ -7112,6 +7264,17 @@ async def _handle_ading_auto_assign(
 
     if search_res is None:
         _ADING_AUTO_ASSIGN_DEDUP.pop(dedup_key, None)
+        record_ops_assign_history(
+            state_dir,
+            config.tzinfo,
+            order=" / ".join(parsed["queries"]),
+            tech=parsed["nama_tim"] or "-",
+            sto=parsed.get("sto") or "",
+            status="fail",
+            source="Auto ADING",
+            detail=f"Order tidak ditemukan: {last_err[:120]}",
+            customer=parsed.get("customer") or "",
+        )
         logger.warning("[ADING-AUTOASSIGN] Order %s tidak ditemukan di Lensa Ops: %s", parsed["queries"], last_err)
         await _notify_admins(
             "⚠️ <b>Auto-Assign ADING Gagal (Order Tidak Ditemukan)</b>\n\n"
@@ -7135,6 +7298,17 @@ async def _handle_ading_auto_assign(
     )
     if not tech_nik:
         _ADING_AUTO_ASSIGN_DEDUP.pop(dedup_key, None)
+        record_ops_assign_history(
+            state_dir,
+            config.tzinfo,
+            order=used_query,
+            tech=parsed["nama_tim"] or "-",
+            sto=sto,
+            status="fail",
+            source="Auto ADING",
+            detail=f"Teknisi '{parsed['nama_tim'] or '-'}' tidak cocok di Lensa Ops",
+            customer=parsed.get("customer") or "",
+        )
         logger.warning("[ADING-AUTOASSIGN] Teknisi '%s' tidak cocok untuk order %s (STO %s)", parsed["nama_tim"], used_query, sto)
         await _notify_admins(
             "⚠️ <b>Auto-Assign ADING Gagal (Teknisi Tidak Cocok)</b>\n\n"
@@ -7163,6 +7337,18 @@ async def _handle_ading_auto_assign(
             "skipped": True,
         }
         save_ading_auto_assign_state(state_dir, aa_state)
+        record_ops_assign_history(
+            state_dir,
+            config.tzinfo,
+            order=used_query,
+            tech=tech_label,
+            nik=tech_nik,
+            sto=sto,
+            status="skip",
+            source="Auto ADING",
+            detail="Sudah ter-assign ke teknisi yang sama",
+            customer=parsed.get("customer") or "",
+        )
         logger.info("[ADING-AUTOASSIGN] Order %s sudah ter-assign ke %s (%s), skip.", used_query, tech_label, tech_nik)
         return True
 
@@ -7170,6 +7356,18 @@ async def _handle_ading_auto_assign(
         res = await worker.assign_order(order_data, tech_nik, _notify_admins, reason="Lain-lain: WO tidak bisa di pickup")
     except Exception as exc:
         _ADING_AUTO_ASSIGN_DEDUP.pop(dedup_key, None)
+        record_ops_assign_history(
+            state_dir,
+            config.tzinfo,
+            order=used_query,
+            tech=tech_label,
+            nik=tech_nik,
+            sto=sto,
+            status="fail",
+            source="Auto ADING",
+            detail=str(exc)[:150],
+            customer=parsed.get("customer") or "",
+        )
         logger.warning("[ADING-AUTOASSIGN] Gagal assign %s ke %s (%s): %s", used_query, tech_label, tech_nik, exc)
         await _notify_admins(
             "❌ <b>Auto-Assign ADING Gagal</b>\n\n"
@@ -7205,6 +7403,18 @@ async def _handle_ading_auto_assign(
     save_ading_auto_assign_state(state_dir, aa_state)
 
     resp_preview = str(res.get("response") or "Berhasil di-assign").strip()[:200]
+    record_ops_assign_history(
+        state_dir,
+        config.tzinfo,
+        order=used_query,
+        tech=tech_label,
+        nik=tech_nik,
+        sto=sto,
+        status="ok",
+        source="Auto ADING",
+        detail=resp_preview,
+        customer=cust_val,
+    )
     await _notify_admins(
         "✅ <b>Auto-Assign ADING Berhasil!</b>\n\n"
         f"📋 Order: <code>{html.escape(used_query)}</code>\n"
@@ -9500,6 +9710,18 @@ def _spawn_ops_assign_task(
                 area=f"STO {sto}" if sto else "",
             )
             resp_preview = str(res.get("response") or "Berhasil di-assign").strip()
+            record_ops_assign_history(
+                config.schedules_file.parent,
+                config.tzinfo,
+                order=query_text,
+                tech=tech_label,
+                nik=tech_nik,
+                sto=sto,
+                status="ok",
+                source="Manual",
+                detail=resp_preview,
+                customer=cust_val,
+            )
             if len(resp_preview) > 250:
                 resp_preview = resp_preview[:247] + "..."
             msg_html = (
@@ -9524,6 +9746,17 @@ def _spawn_ops_assign_task(
             except TelegramError:
                 await context.bot.send_message(chat_id=chat_id, text=msg_html, parse_mode="HTML", reply_markup=markup)
         except Exception as exc:
+            record_ops_assign_history(
+                config.schedules_file.parent,
+                config.tzinfo,
+                order=query_text,
+                tech=tech_label,
+                nik=tech_nik,
+                sto=sto,
+                status="fail",
+                source="Manual",
+                detail=str(exc)[:150],
+            )
             err_html = (
                 f"❌ <b>Gagal Assign</b> <code>{html.escape(query_text)}</code> ke <b>{html.escape(tech_label)}</b>:\n"
                 f"<code>{html.escape(str(exc))}</code>"

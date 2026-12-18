@@ -1529,6 +1529,33 @@ async def test_lensa_worker_circuit_breaker_prevents_login_spam_lockout(tmp_path
     assert w2._blocked_cred_hash == ""
 
 
+def test_ops_assign_history_records_ok_skip_and_fail_with_filters(tmp_path) -> None:
+    from zoneinfo import ZoneInfo
+    from bot import format_ops_assign_history_view, load_ops_assign_history, record_ops_assign_history
+
+    tz = ZoneInfo("Asia/Makassar")
+    record_ops_assign_history(tmp_path, tz, order="WO111", tech="ARIFIN - 16983839", nik="16983839", sto="NNK", status="ok", source="Manual", detail="OK")
+    record_ops_assign_history(tmp_path, tz, order="WO222", tech="ANJELO MARTIN WEO", nik="16060723", sto="NNK", status="skip", source="Auto ADING", detail="Sudah ter-assign")
+    record_ops_assign_history(tmp_path, tz, order="WO333", tech="DANI (NNK)", sto="NNK", status="fail", source="Auto ADING", detail="Order tidak ditemukan")
+
+    items = load_ops_assign_history(tmp_path)
+    assert len(items) == 3
+    assert [x["status"] for x in items] == ["fail", "skip", "ok"]
+
+    html_all, kb_all = format_ops_assign_history_view(tmp_path, filter_mode="all", origin="prov")
+    assert "WO111" in html_all and "WO222" in html_all and "WO333" in html_all
+    assert "Order tidak ditemukan" in html_all
+    cbs = [btn.callback_data for row in kb_all.inline_keyboard for btn in row]
+    assert "ops:history:prov:fail:0" in cbs
+
+    html_fail, _ = format_ops_assign_history_view(tmp_path, filter_mode="fail", origin="prov")
+    assert "WO333" in html_fail and "WO111" not in html_fail
+
+    html_ok, _ = format_ops_assign_history_view(tmp_path, filter_mode="ok", origin="prov")
+    assert "WO111" in html_ok and "WO222" in html_ok and "WO333" not in html_ok
+
+
+
 
 
 
