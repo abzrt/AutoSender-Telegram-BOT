@@ -68,11 +68,18 @@ def is_reboot_success(reboot_text: str) -> bool:
 
 
 def format_ont_report_html(result: dict[str, Any], *, include_reboot: bool = False) -> str:
-    """Format hasil ukur / restart ONT menjadi pesan Telegram HTML yang rapi."""
+    """Format hasil ukur / restart ONT menjadi pesan Telegram HTML yang ringkas dan rapi."""
     no_inet = html.escape(str(result.get("no_internet") or "-"))
-    ukur_txt = str(result.get("ukur_text") or "-").strip()
+    raw_ukur = str(result.get("ukur_text") or "-").strip()
     reboot_txt = str(result.get("reboot_text") or "").strip()
 
+    # Rapikan teks ukur: buang kalimat pembuka & baris kosong berlebih agar tampilan lebih ringkas
+    compact_lines = [
+        ln.strip()
+        for ln in raw_ukur.splitlines()
+        if ln.strip() and not ln.strip().lower().startswith("berikut hasil pengukuran i-booster")
+    ]
+    ukur_txt = "\n".join(compact_lines) or raw_ukur
     if len(ukur_txt) > 3200:
         ukur_txt = ukur_txt[:3200] + "\n... (terpotong)"
 
@@ -86,15 +93,16 @@ def format_ont_report_html(result: dict[str, Any], *, include_reboot: bool = Fal
         ]
         if reboot_txt:
             lines.append(f"🔄 Status Reboot: <b>{html.escape(reboot_txt)}</b>")
-        lines.append(f"\n<b>📶 Hasil Ukur I-Booster:</b>\n<pre>{html.escape(ukur_txt)}</pre>")
+        if not ok and ukur_txt and ukur_txt != "-":
+            lines.append(f"\n<i>{html.escape(ukur_txt[:300])}</i>")
         return "\n".join(lines)
 
     found = bool(result.get("found"))
     header_icon = "📶" if found else "⚠️"
     return (
         f"{header_icon} <b>Hasil Ukur ONT (I-Booster)</b>\n"
-        f"🌐 No. Internet: <code>{no_inet}</code>\n\n"
-        f"<pre>{html.escape(ukur_txt)}</pre>"
+        f"🌐 No. Internet: <code>{no_inet}</code>\n"
+        f"<blockquote expandable>{html.escape(ukur_txt)}</blockquote>"
     )
 
 

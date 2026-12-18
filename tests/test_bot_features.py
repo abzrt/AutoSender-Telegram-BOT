@@ -896,6 +896,21 @@ def test_lensa_ont_helpers_and_provisioning_buttons() -> None:
     assert "Restart ONT Selesai" in html_out
     assert "162511006691" in html_out
     assert "Action Reboot : Berhasil" in html_out
+    assert "<pre>" not in html_out
+    assert "<blockquote" not in html_out
+
+    html_ukur = format_ont_report_html(
+        {
+            "ok": True,
+            "found": True,
+            "no_internet": "162511006691",
+            "ukur_text": "Berikut hasil pengukuran i-booster untuk nomor internet 162511006691.\n\nCLID = GPON02\nONU Status : ONLINE",
+        },
+        include_reboot=False,
+    )
+    assert "<blockquote expandable>" in html_ukur
+    assert "<pre>" not in html_ukur
+    assert "Berikut hasil pengukuran" not in html_ukur
 
     prov_cbs = [btn.callback_data for row in build_provisioning_menu_keyboard().inline_keyboard for btn in row]
     assert "prov:ont:ukur" in prov_cbs
