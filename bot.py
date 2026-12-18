@@ -11074,25 +11074,12 @@ async def post_init(application: Application) -> None:
     tech_commands = get_tech_commands()
     admin_commands = [
         BotCommand("menu", "Buka menu utama interaktif"),
-        BotCommand("wo", "Ambil SS HD Workorder (WONUM / No AO / No SC)"),
-        BotCommand("assign", "Assign WO Provisioning / INC Assurance (Lensa Ops)"),
-        BotCommand("cek", "Cek status tiket INC / WO / AO / SC (Lensa Ops)"),
-        BotCommand("sto", "Filter STO aktif (NNK, SNY, MLN, TPE)"),
-        BotCommand("checklist", "Checklist hasil pekerjaan (Prov/Assur/Maint)"),
-        BotCommand("ukuront", "Ukur / Restart ONT via I-Booster (Lensa)"),
-        BotCommand("listpsb", "Lihat List PSB Harian Provisioning"),
-        BotCommand("rekappsb", "Rekap lengkap Provisioning (Excel .xlsx)"),
-        BotCommand("listclosing", "Lihat List Closing Tiket Assurance"),
-        BotCommand("targets", "Kelola ID Grup/User/Channel"),
-        BotCommand("presets", "Kelola preset tim/shift tag"),
-        BotCommand("history", "Lihat riwayat pengiriman"),
-        BotCommand("backup", "Backup file konfigurasi"),
-        BotCommand("restore", "Restore file JSON backup"),
-        BotCommand("admin", "Kelola daftar admin bot"),
-        BotCommand("schedule", "Buat jadwal pesan cepat"),
-        BotCommand("list", "Lihat daftar jadwal"),
-        BotCommand("chatid", "Cek Chat ID saat ini"),
-        BotCommand("cancel", "Batalkan proses saat ini"),
+        BotCommand("wo", "Ambil SS HD Workorder (WONUM / AO / SC)"),
+        BotCommand("assign", "Assign WO / INC (Lensa Ops)"),
+        BotCommand("cek", "Cek status INC / WO / AO / SC (Lensa Ops)"),
+        BotCommand("ukuront", "Ukur / Restart ONT (I-Booster)"),
+        BotCommand("listpsb", "List PSB Harian Provisioning"),
+        BotCommand("listclosing", "List Closing Tiket Assurance"),
     ]
     await application.bot.set_my_commands(tech_commands)
     all_admins = get_all_admin_ids(config, application.bot_data)
