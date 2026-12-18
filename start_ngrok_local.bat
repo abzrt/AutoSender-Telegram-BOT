@@ -18,8 +18,13 @@ if "%NGROK_DOMAIN%"=="" (
     exit /b 1
 )
 
+set "NGROK_EXE=%LOCALAPPDATA%\Microsoft\WinGet\Packages\Ngrok.Ngrok_Microsoft.Winget.Source_8wekyb3d8bbwe\ngrok.exe"
+if not exist "%NGROK_EXE%" set "NGROK_EXE=%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe"
+if not exist "%NGROK_EXE%" set "NGROK_EXE=%~dp0bin\ngrok.exe"
+if not exist "%NGROK_EXE%" set "NGROK_EXE=ngrok"
+
 :loop
-echo [%date% %time%] Menjalankan ngrok -> https://%NGROK_DOMAIN% (port 8080) ... > "data\ngrok.log"
-"bin\ngrok.exe" http --authtoken "%NGROK_AUTHTOKEN%" --url="https://%NGROK_DOMAIN%" 8080 --log=stdout >> "data\ngrok.log" 2>&1
+echo [%date% %time%] Menjalankan ngrok to https://%NGROK_DOMAIN% (port 8080) ... > "data\ngrok.log"
+"%NGROK_EXE%" http --authtoken "%NGROK_AUTHTOKEN%" --domain="%NGROK_DOMAIN%" 8080 --log=stdout >> "data\ngrok.log" 2>&1
 timeout /t 5 /nobreak >nul
 goto loop
