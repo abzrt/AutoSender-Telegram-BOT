@@ -586,8 +586,24 @@ class WfmFlowWorker:
                             timeout=30000,
                         )
                     except Exception as nav_exc:
-                        if "ERR_ABORTED" in str(nav_exc):
+                        err_s = str(nav_exc)
+                        if "ERR_ABORTED" in err_s:
                             await asyncio.sleep(1.5)
+                            await page.goto(
+                                target_url,
+                                wait_until="domcontentloaded",
+                                referer=f"{FLOW_BASE_URL}/home",
+                                timeout=30000,
+                            )
+                        elif "ERR_TOO_MANY_REDIRECTS" in err_s:
+                            logger.warning("[WFM] ERR_TOO_MANY_REDIRECTS saat buka %s -> clear cookies & re-login otomatis...", target_url)
+                            try:
+                                if self._context is not None:
+                                    await self._context.clear_cookies()
+                            except Exception:
+                                pass
+                            self.session_active = False
+                            await self._perform_login_and_otp(page, notify_otp_cb)
                             await page.goto(
                                 target_url,
                                 wait_until="domcontentloaded",
