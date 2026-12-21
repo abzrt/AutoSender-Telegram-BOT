@@ -1,4 +1,4 @@
-@echo off
+adi@echo off
 title Telegram AutoSender Bot (Local PC)
 cd /d "%~dp0"
 set PYTHONUNBUFFERED=1
