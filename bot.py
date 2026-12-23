@@ -84,8 +84,6 @@ from otp_forwarder import AutoOtpForwarder, TechOtpLoginManager, load_otp_config
 from gsheet_psb import (
     PSB_GSHEET_MAIN_URL,
     PSB_GSHEET_URL,
-    parse_tech_psb_report,
-    submit_tech_psb_to_gsheet,
     sync_ading_done_to_gsheet,
     sync_ading_group_to_gsheet_range,
     sync_recent_ading_group_to_gsheet,
@@ -137,8 +135,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
     OTP_LINK_2FA,
     PROVI_REKAP_ASK_RANGE,
     ONT_SET_PASS,
-    TECH_PSB_REKAP_INPUT,
-) = range(36)
+) = range(35)
 
 
 def parse_chat_ids(raw: str) -> list[int | str]:
@@ -10424,102 +10421,6 @@ async def cmd_cek(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     return ConversationHandler.END
 
 
-async def tech_psb_rekap_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Mulai input laporan Rekap PSB oleh teknisi Provisioning -> otomatis masuk ke sheet NIK masing-masing."""
-    query = update.callback_query
-    if not query:
-        return ConversationHandler.END
-    config: BotConfig = context.bot_data["config"]
-    tech_info = get_tech_user(update, config)
-    if tech_info is None and not is_admin(update, config, context.bot_data):
-        await query.answer("Akses khusus teknisi terdaftar.", show_alert=True)
-        return ConversationHandler.END
-    await query.answer()
-
-    t_name = (tech_info or {}).get("name") or (update.effective_user.full_name if update.effective_user else "Teknisi")
-    t_nik = (tech_info or {}).get("nik") or "-"
-    await query.edit_message_text(
-        f"<b>📝 Lapor Rekap PSB — {html.escape(t_name)}</b>\n"
-        f"🪪 Sheet tujuan: <code>{html.escape(t_nik)} {html.escape(t_name)}</code>\n\n"
-        "Silakan kirim data order PSB Anda (bisa <b>paste langsung dari ADING</b> atau ketik format berikut):\n"
-        "<pre>SC: AOi42612110947279947d7a10\n"
-        "WONUM: WO070157169\n"
-        "TIPE ORDER: CREATE\n"
-        "NAMA: Nama Pelanggan\n"
-        "QR PELANGGAN: T2X03QNEH71S\n"
-        "QR ODP: T2X04RMR8KDK</pre>\n"
-        "<i>Tanggal, NIK, &amp; Nama Teknisi otomatis terisi dari profil Anda.</i>",
-        parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton("📊 Buka Google Sheet Rekap", url=PSB_GSHEET_URL)],
-                [InlineKeyboardButton("❌ Batal", callback_data="wiz:cancel")],
-            ]
-        ),
-    )
-    return TECH_PSB_REKAP_INPUT
-
-
-async def tech_psb_rekap_receive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Terima laporan Rekap PSB teknisi, simpan lokal, dan kirim ke sheet NIK masing-masing di Google Sheets."""
-    if not update.message or not update.message.text or not update.effective_chat:
-        return TECH_PSB_REKAP_INPUT
-    config: BotConfig = context.bot_data["config"]
-    tech_info = get_tech_user(update, config)
-    if tech_info is None and not is_admin(update, config, context.bot_data):
-        await deny_access(update)
-        return ConversationHandler.END
-
-    try:
-        report = parse_tech_psb_report(update.message.text)
-    except ValueError as exc:
-        await update.message.reply_text(
-            f"⚠️ {exc}\n\nSilakan kirim ulang data Rekap PSB Anda, atau tekan Batal:",
-            reply_markup=build_cancel_keyboard(),
-        )
-        return TECH_PSB_REKAP_INPUT
-
-    t_name = (tech_info or {}).get("name") or (update.effective_user.full_name if update.effective_user else "Admin")
-    t_nik = (tech_info or {}).get("nik") or str(update.effective_user.id if update.effective_user else "ADMIN")
-    status_msg = await update.message.reply_html("⏳ <b>Mengirim Rekap PSB ke Google Sheet Anda...</b>")
-    res = await submit_tech_psb_to_gsheet(
-        config.schedules_file.parent,
-        config.tzinfo,
-        nik=t_nik,
-        nama_teknisi=t_name,
-        report=report,
-    )
-    sync_line = (
-        f"✅ <b>Tersinkron ke Google Sheet:</b> <code>{html.escape(res['sheet'])}</code>"
-        if res.get("synced")
-        else f"⚠️ <b>Status Sheet:</b> <i>{html.escape(str(res.get('message') or '-'))}</i>"
-    )
-    summary = (
-        "<b>📝 Laporan Rekap PSB Diterima</b>\n\n"
-        f"📅 Tanggal: <code>{html.escape(res['tanggal'])}</code>\n"
-        f"👷 Teknisi: <b>{html.escape(t_name)}</b> (<code>{html.escape(t_nik)}</code>)\n"
-        f"🔖 SC: <code>{html.escape(report['sc'] or '-')}</code>\n"
-        f"📋 WONUM: <code>{html.escape(report['wonum'] or '-')}</code>\n"
-        f"🏷️ Tipe Order: <code>{html.escape(report['tipe_order'])}</code>\n"
-        f"👤 Pelanggan: <b>{html.escape(report['nama_customer'] or '-')}</b>\n"
-        f"📡 QR Pelanggan: <code>{html.escape(report['qr_pelanggan'] or '-')}</code>\n"
-        f"🔌 QR ODP: <code>{html.escape(report['qr_odp'] or '-')}</code>\n\n"
-        f"{sync_line}"
-    )
-    kb = InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("📝 Lapor Rekap PSB Lagi", callback_data="tech:rekap:start")],
-            [InlineKeyboardButton("📊 Buka Google Sheet Rekap", url=PSB_GSHEET_URL)],
-            [InlineKeyboardButton("⬅️ Menu Teknisi", callback_data="menu:home")],
-        ]
-    )
-    try:
-        await status_msg.edit_text(summary, parse_mode="HTML", reply_markup=kb)
-    except TelegramError:
-        await update.message.reply_html(summary, reply_markup=kb)
-    return ConversationHandler.END
-
-
 async def tech_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     query = update.callback_query
     if not query:
@@ -11457,7 +11358,6 @@ def main() -> None:
             CallbackQueryHandler(provi_rekap_custom_start, pattern=r"^prov:(rekap_xlsx|gsheet_sync):custom$"),
             CallbackQueryHandler(tech_add_start, pattern=r"^tech:add$"),
             CallbackQueryHandler(tech_otp_link_start, pattern=r"^tech:otplink$"),
-            CallbackQueryHandler(tech_psb_rekap_start, pattern=r"^tech:rekap:start$"),
             CallbackQueryHandler(tech_reg_start, pattern=r"^techreg:start$"),
         ],
         states={
@@ -11576,9 +11476,6 @@ def main() -> None:
             ],
             TECH_ADD_INPUT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, tech_add_save),
-            ],
-            TECH_PSB_REKAP_INPUT: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, tech_psb_rekap_receive),
             ],
             TECH_REG_NAME: [
                 CallbackQueryHandler(tech_reg_pick, pattern=r"^techreg:pick:.+$"),

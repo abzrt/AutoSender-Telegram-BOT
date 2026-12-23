@@ -420,41 +420,6 @@ async def sync_ading_done_to_gsheet(
     return {**res, "nik": nik, "nama_teknisi": tech_name, "sto": parsed.get("sto") or "", "is_done": is_done}
 
 
-async def clear_all_tech_psb_gsheets(state_dir: Path) -> dict[str, Any]:
-    """Hapus semua baris data (kecuali header baris 1) di seluruh tab teknisi NNK & SNY."""
-    webhook_url = os.getenv("PSB_GSHEET_WEBHOOK_URL", "").strip()
-    if not webhook_url:
-        raise RuntimeError("PSB_GSHEET_WEBHOOK_URL belum diatur di .env.")
-    secret = os.getenv("PSB_GSHEET_SECRET", "ading-psb-rekap-2026").strip()
-    sheet_id = os.getenv("PSB_GSHEET_ID", PSB_GSHEET_ID).strip() or PSB_GSHEET_ID
-
-    cleared: list[str] = []
-    failed: list[str] = []
-    async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
-        for nik, full_name, _aliases in NNK_SNY_TECH_PROFILES:
-            payload = {
-                "secret": secret,
-                "spreadsheet_id": sheet_id,
-                "action": "replace_rows",
-                "nik": nik,
-                "nama_teknisi": full_name,
-                "rows": [],
-            }
-            try:
-                resp = await client.post(webhook_url, json=payload)
-                data = resp.json() if resp.status_code == 200 else {}
-                if isinstance(data, dict) and data.get("ok"):
-                    cleared.append(str(data.get("sheet") or f"{nik} {full_name}"))
-                else:
-                    failed.append(f"{nik} {full_name}")
-            except Exception as exc:
-                logger.warning("[GSHEET-PSB] Gagal hapus sheet %s: %s", nik, exc)
-                failed.append(f"{nik} {full_name}")
-
-    _save_ading_gsheet_synced(state_dir, {})
-    return {"cleared": cleared, "failed": failed}
-
-
 def _resolve_gsheet_date_range(tz: Any, range_mode: str) -> tuple[datetime, datetime, str]:
     """Konversi range_mode ('YYYY-MM-DD..YYYY-MM-DD' atau 'YYYY-MM') ke (start_dt, end_dt, label)."""
     from datetime import timedelta
