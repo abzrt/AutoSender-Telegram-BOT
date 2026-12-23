@@ -1570,6 +1570,56 @@ def test_ops_assign_history_records_ok_skip_and_fail_with_filters(tmp_path) -> N
     assert "WO111" in html_ok and "WO222" in html_ok and "WO333" not in html_ok
 
 
+@pytest.mark.anyio
+async def test_tech_psb_rekap_parser_menu_and_gsheet_submit(tmp_path, monkeypatch) -> None:
+    from zoneinfo import ZoneInfo
+    from bot import build_tech_menu_keyboard
+    from gsheet_psb import PSB_GSHEET_URL, parse_tech_psb_report, submit_tech_psb_to_gsheet
+
+    # 1. Tombol Rekap PSB & link Google Sheet muncul di menu Teknisi PROVISIONING saja
+    kb_prov = build_tech_menu_keyboard({"division": "PROVISIONING"})
+    prov_cbs = [btn.callback_data for row in kb_prov.inline_keyboard for btn in row if btn.callback_data]
+    prov_urls = [btn.url for row in kb_prov.inline_keyboard for btn in row if btn.url]
+    assert "tech:rekap:start" in prov_cbs
+    assert PSB_GSHEET_URL in prov_urls
+
+    kb_assur = build_tech_menu_keyboard({"division": "ASSURANCE"})
+    assur_cbs = [btn.callback_data for row in kb_assur.inline_keyboard for btn in row if btn.callback_data]
+    assert "tech:rekap:start" not in assur_cbs
+
+    # 2. Parser mendukung paste ADING maupun format key-value ringkas
+    rep1 = parse_tech_psb_report(
+        "NO SC : AOi42612110947279947d7a10\n"
+        "NO WONUM : WO070157169\n"
+        "NAMA PELANGGAN : triyadi\n"
+        "LABEL DC : T2X03QNEH71S\n"
+        "QR ODP : T2X04RMR8KDK\n"
+    )
+    assert rep1["sc"] == "AOi42612110947279947d7a10"
+    assert rep1["wonum"] == "WO070157169"
+    assert rep1["tipe_order"] == "CREATE"
+    assert rep1["nama_customer"] == "triyadi"
+    assert rep1["qr_pelanggan"] == "T2X03QNEH71S"
+    assert rep1["qr_odp"] == "T2X04RMR8KDK"
+
+    rep_pda = parse_tech_psb_report("SC: PDAk4261208023731339218130\nWO: WO069975743\nNAMA: LIDYA")
+    assert rep_pda["tipe_order"] == "PDA"
+
+    # 3. Submit lokal & webhook (tanpa webhook -> tersimpan lokal rapi)
+    monkeypatch.delenv("PSB_GSHEET_WEBHOOK_URL", raising=False)
+    res = await submit_tech_psb_to_gsheet(
+        tmp_path,
+        ZoneInfo("Asia/Makassar"),
+        nik="16060723",
+        nama_teknisi="ANJELO MARTIN WEO",
+        report=rep1,
+    )
+    assert res["ok"] is True
+    assert res["synced"] is False
+    assert (tmp_path / "tech_psb_rekap.json").exists()
+
+
+
 
 
 
