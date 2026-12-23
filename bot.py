@@ -1985,16 +1985,14 @@ def build_tech_menu_keyboard(tech_info: dict[str, str] | None = None, *, otp_lin
         if otp_linked
         else InlineKeyboardButton("🔗 Hubungkan Auto-OTP", callback_data="tech:otplink")
     )
-    rows_tech = [
-        [assign_btn],
-        [cek_btn],
-        [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
-    ]
-    if is_prov:
-        rows_tech.append([InlineKeyboardButton("📝 Lapor Rekap PSB", callback_data="tech:rekap:start")])
-        rows_tech.append([InlineKeyboardButton("📊 Buka Google Sheet Rekap", url=PSB_GSHEET_URL)])
-    rows_tech.append([otp_btn])
-    return InlineKeyboardMarkup(rows_tech)
+    return InlineKeyboardMarkup(
+        [
+            [assign_btn],
+            [cek_btn],
+            [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
+            [otp_btn],
+        ]
+    )
 
 
 def format_otp_menu(state_dir: Path, known_groups: dict[str, dict[str, str]]) -> tuple[str, InlineKeyboardMarkup]:

@@ -1576,12 +1576,10 @@ async def test_tech_psb_rekap_parser_menu_and_gsheet_submit(tmp_path, monkeypatc
     from bot import build_tech_menu_keyboard
     from gsheet_psb import PSB_GSHEET_URL, parse_tech_psb_report, submit_tech_psb_to_gsheet
 
-    # 1. Tombol Rekap PSB & link Google Sheet muncul di menu Teknisi PROVISIONING saja
+    # 1. Menu teknisi tetap ringkas (tanpa tombol Rekap PSB manual; auto-rekap jalan otomatis dari ADING)
     kb_prov = build_tech_menu_keyboard({"division": "PROVISIONING"})
     prov_cbs = [btn.callback_data for row in kb_prov.inline_keyboard for btn in row if btn.callback_data]
-    prov_urls = [btn.url for row in kb_prov.inline_keyboard for btn in row if btn.url]
-    assert "tech:rekap:start" in prov_cbs
-    assert PSB_GSHEET_URL in prov_urls
+    assert "tech:rekap:start" not in prov_cbs
 
     kb_assur = build_tech_menu_keyboard({"division": "ASSURANCE"})
     assur_cbs = [btn.callback_data for row in kb_assur.inline_keyboard for btn in row if btn.callback_data]
