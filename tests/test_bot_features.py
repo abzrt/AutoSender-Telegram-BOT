@@ -1619,6 +1619,53 @@ async def test_tech_psb_rekap_parser_menu_and_gsheet_submit(tmp_path, monkeypatc
     assert (tmp_path / "tech_psb_rekap.json").exists()
 
 
+@pytest.mark.anyio
+async def test_ading_done_auto_sync_to_gsheet_nnk_sny_only(tmp_path, monkeypatch) -> None:
+    from zoneinfo import ZoneInfo
+    from gsheet_psb import parse_ading_done_for_gsheet, resolve_nnk_sny_technician, sync_ading_done_to_gsheet
+
+    sample_done = (
+        "DONE\n"
+        "NO SC               : AOi4261130031835807fe3920\n"
+        "NO WONUM            : WO069459357\n"
+        "STO                 : NNK\n"
+        "STATUS ORDER        : COMPWORK\n"
+        "NAMA PELANGGAN      : SURASNI\n"
+        "NAMA ODP            : ODP-NNK-FAJ/065\n"
+        "SN ONT              : ZTEGDF3AF940\n"
+        "LABEL DC            : T2X0363BMIS8\n"
+        "NAMA TIM            : ANJELO (NNK)\n"
+        "STATUS              : DONE\n"
+    )
+    p = parse_ading_done_for_gsheet(sample_done)
+    assert p is not None
+    assert p["wonum"] == "WO069459357"
+    assert p["nama_customer"] == "SURASNI"
+    assert p["qr_pelanggan"] == "T2X0363BMIS8"
+    assert resolve_nnk_sny_technician(p["nama_tim"]) == ("16060723", "ANJELO MARTIN WEO")
+
+    # Bukan STO NNK/SNY (misal MLN) -> diabaikan
+    assert parse_ading_done_for_gsheet(sample_done.replace("STO                 : NNK", "STO                 : MLN")) is None
+    # Belum DONE (misal STARTWORK) -> diabaikan
+    assert parse_ading_done_for_gsheet(sample_done.replace("DONE\n", "STARTWORK\n").replace("STATUS              : DONE", "STATUS              : STARTWORK")) is None
+
+    # Mock submit_tech_psb_to_gsheet -> dipanggil sekali, lalu ter-dedup pada panggilan kedua
+    calls: list[dict] = []
+
+    async def _fake_submit(state_dir, tz, *, nik, nama_teknisi, report):
+        calls.append({"nik": nik, "nama": nama_teknisi, "report": report})
+        return {"ok": True, "synced": True, "sheet": f"{nik} {nama_teknisi}", "tanggal": "2026-12-23", "message": "OK", "report": report}
+
+    import gsheet_psb
+    monkeypatch.setattr(gsheet_psb, "submit_tech_psb_to_gsheet", _fake_submit)
+    r1 = await sync_ading_done_to_gsheet(tmp_path, ZoneInfo("Asia/Makassar"), sample_done)
+    assert r1 is not None and r1["synced"] is True
+    assert len(calls) == 1 and calls[0]["nik"] == "16060723"
+    r2 = await sync_ading_done_to_gsheet(tmp_path, ZoneInfo("Asia/Makassar"), sample_done)
+    assert r2 is None and len(calls) == 1
+
+
+
 
 
 

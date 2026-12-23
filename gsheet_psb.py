@@ -209,3 +209,175 @@ async def submit_tech_psb_to_gsheet(
         "message": message,
         "report": report,
     }
+
+
+NNK_SNY_TECH_PROFILES: list[tuple[str, str, tuple[str, ...]]] = [
+    ("16983839", "ARIFIN", ("ARIFIN",)),
+    ("16013401", "AHMAD SYAHRIZAL RAMADHANI", ("DANI", "DHANI", "RAMADHANI", "SYAHRIZAL")),
+    ("16040678", "MUHAMMAD RISQI", ("RISQI", "RIZQI")),
+    ("16060723", "ANJELO MARTIN WEO", ("ANJELO", "ANJELLO")),
+    ("16995717", "MUH. NAZAR ALFATH", ("NAZAR", "ALFATH")),
+    ("16031793", "ALIF JUNAIDI", ("ALIF", "JUNAIDI")),
+    ("16961127", "ANDI MUHAMMAD RAJAB", ("RAJAB",)),
+]
+
+
+def resolve_nnk_sny_technician(
+    nama_tim: str,
+    *,
+    entity_user_ids: list[int] | None = None,
+    tech_users: dict[str, dict[str, str]] | None = None,
+) -> tuple[str, str]:
+    """Cocokkan NAMA TIM ADING ke (nik, nama) khusus teknisi NNK & SNY."""
+    for uid in entity_user_ids or []:
+        info = (tech_users or {}).get(str(uid))
+        if isinstance(info, dict):
+            u_sto = str(info.get("sto") or "").strip().upper()
+            u_nik = str(info.get("nik") or "").strip()
+            u_name = str(info.get("name") or "").strip()
+            if u_nik and u_sto in ("NNK", "SNY"):
+                return u_nik, u_name or u_nik
+
+    clean_tim = re.sub(r"\([^)]*\)", " ", nama_tim or "").strip().upper()
+    clean_tim = re.sub(r"[^A-Z0-9\s]", " ", clean_tim)
+    words = set(w for w in clean_tim.split() if len(w) >= 2)
+    if not words:
+        return "", ""
+
+    for nik, full_name, aliases in NNK_SNY_TECH_PROFILES:
+        if any(a in words for a in aliases):
+            return nik, full_name
+
+    for _uid, info in (tech_users or {}).items():
+        if not isinstance(info, dict):
+            continue
+        if str(info.get("sto") or "").strip().upper() not in ("NNK", "SNY"):
+            continue
+        u_nik = str(info.get("nik") or "").strip()
+        u_name = str(info.get("name") or "").strip()
+        u_words = set(re.sub(r"[^A-Z0-9\s]", " ", u_name.upper()).split())
+        if u_nik and words and words.issubset(u_words):
+            return u_nik, u_name
+    return "", ""
+
+
+def parse_ading_done_for_gsheet(text: str) -> dict[str, str] | None:
+    """Parse pesan ADING grup hanya jika STATUS == DONE dan STO NNK/SNY."""
+    if not text or not text.strip():
+        return None
+    fields: dict[str, str] = {}
+    first_line = ""
+    for raw_line in text.splitlines():
+        s = raw_line.strip()
+        if s and not first_line:
+            first_line = s.upper()
+        m = re.match(r"^\s*([A-Za-z0-9 _./-]+?)\s*:\s*(.*)$", raw_line)
+        if not m:
+            continue
+        k = re.sub(r"\s+", " ", m.group(1).strip().upper())
+        v = m.group(2).strip()
+        if k and k not in fields:
+            fields[k] = v
+
+    status = (fields.get("STATUS") or "").strip().upper()
+    if status != "DONE" and first_line != "DONE":
+        return None
+
+    sto = (fields.get("STO") or "").strip().upper()
+    if sto and sto not in ("NNK", "SNY"):
+        return None
+
+    try:
+        report = parse_tech_psb_report(text)
+    except ValueError:
+        return None
+
+    return {
+        **report,
+        "sto": sto,
+        "nama_tim": (fields.get("NAMA TIM") or fields.get("TEKNISI") or "").strip(),
+    }
+
+
+def _load_ading_gsheet_synced(state_dir: Path) -> dict[str, Any]:
+    path = state_dir / "ading_gsheet_synced.json"
+    if not path.exists():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return loaded
+    except Exception:
+        pass
+    return {}
+
+
+def _save_ading_gsheet_synced(state_dir: Path, data: dict[str, Any]) -> None:
+    path = state_dir / "ading_gsheet_synced.json"
+    try:
+        if len(data) > 1000:
+            for old_k in list(data.keys())[:-1000]:
+                data.pop(old_k, None)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("Gagal menyimpan ading_gsheet_synced.json: %s", exc)
+
+
+async def sync_ading_done_to_gsheet(
+    state_dir: Path,
+    tz: Any,
+    text: str,
+    *,
+    entity_user_ids: list[int] | None = None,
+    tech_users: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any] | None:
+    """Jika pesan ADING berstatus DONE dari teknisi NNK/SNY, otomatis kirim 1x ke Google Sheet milik NIK tersebut."""
+    parsed = parse_ading_done_for_gsheet(text)
+    if not parsed:
+        return None
+
+    nik, tech_name = resolve_nnk_sny_technician(
+        parsed.get("nama_tim", ""),
+        entity_user_ids=entity_user_ids,
+        tech_users=tech_users,
+    )
+    if not nik:
+        return None
+
+    order_key = (parsed.get("wonum") or parsed.get("sc") or "").strip().upper()
+    if not order_key:
+        return None
+
+    synced_map = _load_ading_gsheet_synced(state_dir)
+    if order_key in synced_map:
+        return None
+
+    # Tandai lebih dulu agar edit/event berulang tidak menulis baris dobel
+    synced_map[order_key] = {
+        "nik": nik,
+        "tech": tech_name,
+        "time": datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    _save_ading_gsheet_synced(state_dir, synced_map)
+
+    res = await submit_tech_psb_to_gsheet(
+        state_dir,
+        tz,
+        nik=nik,
+        nama_teknisi=tech_name,
+        report={
+            "sc": parsed.get("sc", ""),
+            "wonum": parsed.get("wonum", ""),
+            "tipe_order": parsed.get("tipe_order", "CREATE"),
+            "nama_customer": parsed.get("nama_customer", ""),
+            "qr_pelanggan": parsed.get("qr_pelanggan", ""),
+            "qr_odp": parsed.get("qr_odp", ""),
+        },
+    )
+    if not res.get("synced"):
+        # Jika webhook gagal, hapus tanda dedup agar bisa dicoba ulang bila ada update lagi
+        synced_map.pop(order_key, None)
+        _save_ading_gsheet_synced(state_dir, synced_map)
+    return {**res, "nik": nik, "nama_teknisi": tech_name, "sto": parsed.get("sto") or ""}
+

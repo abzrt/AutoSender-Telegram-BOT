@@ -81,7 +81,7 @@ from lensa_worker import LensaOntWorker, format_ont_report_html, normalize_inter
 from ops_worker import OpsAssignWorker, format_ops_order_summary_html
 from oss_worker import OssIncidentWorker
 from otp_forwarder import AutoOtpForwarder, TechOtpLoginManager, load_otp_config, load_tech_otp_sessions, save_otp_config
-from gsheet_psb import PSB_GSHEET_URL, parse_tech_psb_report, submit_tech_psb_to_gsheet
+from gsheet_psb import PSB_GSHEET_URL, parse_tech_psb_report, submit_tech_psb_to_gsheet, sync_ading_done_to_gsheet
 from provi_rekap import fetch_and_build_provi_rekap, parse_custom_rekap_range
 from wfm_worker import WfmFlowWorker, build_flow_summary_caption, unmask_caption_with_flow_data
 
@@ -7240,6 +7240,41 @@ async def _handle_ading_auto_assign(
     if config is None:
         return False
     state_dir = config.schedules_file.parent
+    # Otomatis isi Google Sheet Rekap PSB jika pesan ADING berstatus DONE (khusus teknisi NNK & SNY)
+    try:
+        gs_res = await sync_ading_done_to_gsheet(
+            state_dir,
+            config.tzinfo,
+            text,
+            entity_user_ids=entity_user_ids,
+            tech_users=load_tech_users(state_dir),
+        )
+        if gs_res and gs_res.get("synced"):
+            rep = gs_res.get("report") or {}
+            logger.info(
+                "[ADING-GSHEET] Auto-rekap DONE %s -> sheet '%s'",
+                rep.get("wonum") or rep.get("sc"),
+                gs_res.get("sheet"),
+            )
+            for aid in sorted(get_all_admin_ids(config, application.bot_data)):
+                try:
+                    await application.bot.send_message(
+                        chat_id=aid,
+                        text=(
+                            "📗 <b>Auto-Rekap PSB ke Google Sheet Berhasil!</b>\n\n"
+                            f"📑 Sheet: <code>{html.escape(str(gs_res.get('sheet') or '-'))}</code>\n"
+                            f"📋 WONUM: <code>{html.escape(str(rep.get('wonum') or '-'))}</code>\n"
+                            f"🔖 SC: <code>{html.escape(str(rep.get('sc') or '-'))}</code>\n"
+                            f"👤 Pelanggan: <b>{html.escape(str(rep.get('nama_customer') or '-'))}</b>\n"
+                            f"📡 QR Pelanggan: <code>{html.escape(str(rep.get('qr_pelanggan') or '-'))}</code>"
+                        ),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+    except Exception as exc:
+        logger.warning("[ADING-GSHEET] Error auto-rekap DONE: %s", exc)
+
     aa_state = load_ading_auto_assign_state(state_dir)
     if not aa_state.get("enabled", True):
         return False
