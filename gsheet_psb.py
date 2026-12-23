@@ -18,6 +18,9 @@ PSB_GSHEET_ID = "1KtL_7-V6T_SlKME_BiiK5FRZXSmIEDaQ60yEY8fZZ4g"
 PSB_GSHEET_URL = (
     f"https://docs.google.com/spreadsheets/d/{PSB_GSHEET_ID}/edit?gid=1903992337#gid=1903992337"
 )
+PSB_GSHEET_MAIN_URL = (
+    "https://docs.google.com/spreadsheets/d/1gFxcbTxFACI7W_9Z-c6LZT9xf-ufswW4qEZuyeIdbcU/edit?gid=0#gid=0"
+)
 
 
 def parse_tech_psb_report(raw_text: str) -> dict[str, str]:
@@ -377,4 +380,92 @@ async def sync_ading_done_to_gsheet(
         synced_map.pop(order_key, None)
         _save_ading_gsheet_synced(state_dir, synced_map)
     return {**res, "nik": nik, "nama_teknisi": tech_name, "sto": parsed.get("sto") or ""}
+
+
+async def sync_recent_ading_group_to_gsheet(
+    state_dir: Path,
+    tz: Any,
+    group_id: int,
+    *,
+    days: int = 3,
+    tech_users: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Sinkronkan update ADING (NNK & SNY) beberapa hari terakhir yang belum masuk ke Google Sheet teknisi."""
+    from datetime import timedelta
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    api_id = int(os.getenv("TG_API_ID") or 0)
+    api_hash = os.getenv("TG_API_HASH") or ""
+    sess = os.getenv("TG_STRING_SESSION") or ""
+    if not (api_id and api_hash and sess):
+        raise RuntimeError("Kredensial Telethon (TG_API_ID/HASH/SESSION) belum diatur.")
+
+    cutoff = datetime.now(tz) - timedelta(days=max(1, days))
+    found: dict[tuple[str, str], dict[str, str]] = {}
+    async with TelegramClient(StringSession(sess), api_id, api_hash) as client:
+        await client.get_dialogs(limit=250)
+        async for m in client.iter_messages(group_id, limit=800):
+            if not m.date:
+                continue
+            dt_local = m.date.astimezone(tz)
+            if dt_local < cutoff:
+                break
+            txt = m.message or ""
+            if not txt.strip():
+                continue
+            parsed = parse_ading_done_for_gsheet(txt)
+            if not parsed:
+                continue
+            nik, tname = resolve_nnk_sny_technician(parsed.get("nama_tim", ""), tech_users=tech_users)
+            if not nik:
+                continue
+            okey = (parsed.get("wonum") or parsed.get("sc") or "").strip().upper()
+            if not okey:
+                continue
+            k = (nik, okey)
+            if k not in found:
+                found[k] = {
+                    "tanggal": dt_local.strftime("%Y-%m-%d"),
+                    "dt": dt_local.strftime("%Y-%m-%d %H:%M:%S"),
+                    "nik": nik,
+                    "nama_teknisi": tname,
+                    "okey": okey,
+                    "sc": parsed.get("sc", ""),
+                    "wonum": parsed.get("wonum", ""),
+                    "tipe_order": parsed.get("tipe_order", "CREATE"),
+                    "nama_customer": parsed.get("nama_customer", ""),
+                    "qr_pelanggan": parsed.get("qr_pelanggan", ""),
+                    "qr_odp": parsed.get("qr_odp", ""),
+                }
+
+    synced_map = _load_ading_gsheet_synced(state_dir)
+    sent = 0
+    skipped = 0
+    failed = 0
+    for item in sorted(found.values(), key=lambda x: x["dt"]):
+        if item["okey"] in synced_map:
+            skipped += 1
+            continue
+        res = await submit_tech_psb_to_gsheet(
+            state_dir,
+            tz,
+            nik=item["nik"],
+            nama_teknisi=item["nama_teknisi"],
+            report={
+                "sc": item["sc"],
+                "wonum": item["wonum"],
+                "tipe_order": item["tipe_order"],
+                "nama_customer": item["nama_customer"],
+                "qr_pelanggan": item["qr_pelanggan"],
+                "qr_odp": item["qr_odp"],
+            },
+        )
+        if res.get("synced"):
+            sent += 1
+            synced_map[item["okey"]] = {"nik": item["nik"], "tech": item["nama_teknisi"], "time": item["dt"]}
+        else:
+            failed += 1
+    _save_ading_gsheet_synced(state_dir, synced_map)
+    return {"total_found": len(found), "sent": sent, "skipped": skipped, "failed": failed}
 

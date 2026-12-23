@@ -81,7 +81,14 @@ from lensa_worker import LensaOntWorker, format_ont_report_html, normalize_inter
 from ops_worker import OpsAssignWorker, format_ops_order_summary_html
 from oss_worker import OssIncidentWorker
 from otp_forwarder import AutoOtpForwarder, TechOtpLoginManager, load_otp_config, load_tech_otp_sessions, save_otp_config
-from gsheet_psb import PSB_GSHEET_URL, parse_tech_psb_report, submit_tech_psb_to_gsheet, sync_ading_done_to_gsheet
+from gsheet_psb import (
+    PSB_GSHEET_MAIN_URL,
+    PSB_GSHEET_URL,
+    parse_tech_psb_report,
+    submit_tech_psb_to_gsheet,
+    sync_ading_done_to_gsheet,
+    sync_recent_ading_group_to_gsheet,
+)
 from provi_rekap import fetch_and_build_provi_rekap, parse_custom_rekap_range
 from wfm_worker import WfmFlowWorker, build_flow_summary_caption, unmask_caption_with_flow_data
 
@@ -284,9 +291,8 @@ def build_provisioning_menu_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("📶 Ukur / Restart ONT", callback_data="prov:ont:ukur")],
             [
                 InlineKeyboardButton("📋 List PSB Hari Ini", callback_data="prov:psblist"),
-                InlineKeyboardButton("📊 Rekap PSB (Excel)", callback_data="prov:rekap_xlsx"),
+                InlineKeyboardButton("📊 Rekap PSB", callback_data="prov:rekap_xlsx"),
             ],
-            [InlineKeyboardButton("📗 Sheet Rekap PSB Teknisi (Google Sheets)", url=PSB_GSHEET_URL)],
             [
                 InlineKeyboardButton("🖥️ Status WFM & Channel", callback_data="prov:wfmstatus"),
                 InlineKeyboardButton("📡 Tes 7 Channel", callback_data="prov:testchannels"),
@@ -5392,24 +5398,31 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if data == "prov:rekap_xlsx":
         await query.edit_message_text(
-            "<b>📊 Rekap Lengkap Provisioning (PSB PROVI)</b>\n\n"
-            "Mengambil data dari grup <b>TEAM PT 1 NUNUKAN</b> &amp; <b>SONIC PT.1 NUNUKAN</b> lalu membuat file Excel (<code>.xlsx</code>) "
-            "sesuai format tab <b>PSB PROVI</b> &amp; <b>REKAP PSB</b>.\n\n"
-            "Pilih rentang waktu rekap:",
+            "<b>📊 Rekap Lengkap Provisioning (Excel &amp; Google Sheets)</b>\n\n"
+            "• <b>Export Excel (.xlsx):</b> Ambil data dari <b>TEAM PT 1 NUNUKAN</b> &amp; <b>SONIC PT.1 NUNUKAN</b> sesuai format tab <b>PSB PROVI</b>.\n"
+            "• <b>Google Sheets:</b> Sync update ADING (NNK &amp; SNY) ke tab masing-masing teknisi atau buka langsung ke-2 Google Sheet Rekap.\n\n"
+            "Pilih aksi di bawah ini:",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
                 [
                     [
-                        InlineKeyboardButton("📅 Hari Ini", callback_data="prov:rekap_xlsx:today"),
-                        InlineKeyboardButton("⏮️ Kemarin", callback_data="prov:rekap_xlsx:yesterday"),
+                        InlineKeyboardButton("📅 Excel Hari Ini", callback_data="prov:rekap_xlsx:today"),
+                        InlineKeyboardButton("⏮️ Excel Kemarin", callback_data="prov:rekap_xlsx:yesterday"),
                     ],
                     [
-                        InlineKeyboardButton("🗓️ 7 Hari Terakhir", callback_data="prov:rekap_xlsx:7d"),
-                        InlineKeyboardButton("📆 Bulan Ini", callback_data="prov:rekap_xlsx:month"),
+                        InlineKeyboardButton("🗓️ Excel 7 Hari", callback_data="prov:rekap_xlsx:7d"),
+                        InlineKeyboardButton("📆 Excel Bulan Ini", callback_data="prov:rekap_xlsx:month"),
                     ],
                     [
-                        InlineKeyboardButton("📆 Bulan Lalu", callback_data="prov:rekap_xlsx:prev_month"),
+                        InlineKeyboardButton("📆 Excel Bulan Lalu", callback_data="prov:rekap_xlsx:prev_month"),
                         InlineKeyboardButton("📅 Filter Tanggal (Custom)", callback_data="prov:rekap_xlsx:custom"),
+                    ],
+                    [
+                        InlineKeyboardButton("🔄 Sync ADING → GSheet Teknisi (3 Hari)", callback_data="prov:gsheet_sync:tech"),
+                    ],
+                    [
+                        InlineKeyboardButton("📗 GSheet 1 (PSB PROVI)", url=PSB_GSHEET_MAIN_URL),
+                        InlineKeyboardButton("📗 GSheet 2 (Per Teknisi)", url=PSB_GSHEET_URL),
                     ],
                     [
                         InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
@@ -5418,6 +5431,49 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 ]
             ),
         )
+        return
+
+    if data == "prov:gsheet_sync:tech":
+        await query.edit_message_text(
+            "⏳ <b>Menyinkronkan update ADING (NNK &amp; SNY) 3 hari terakhir ke Google Sheet Per Teknisi...</b>",
+            parse_mode="HTML",
+        )
+        try:
+            sres = await sync_recent_ading_group_to_gsheet(
+                config.schedules_file.parent,
+                config.tzinfo,
+                ADING_AUTO_ASSIGN_GROUP_ID,
+                days=3,
+                tech_users=load_tech_users(config.schedules_file.parent),
+            )
+            await query.edit_message_text(
+                "✅ <b>Sinkronisasi ADING → Google Sheet Teknisi Selesai!</b>\n\n"
+                f"📋 Order terdeteksi (3 hari): <b>{sres['total_found']}</b>\n"
+                f"🆕 Baru masuk ke GSheet: <b>{sres['sent']}</b>\n"
+                f"⏭️ Sudah ada (skip): <b>{sres['skipped']}</b>\n"
+                f"❌ Gagal: <b>{sres['failed']}</b>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("📗 GSheet 1 (PSB PROVI)", url=PSB_GSHEET_MAIN_URL),
+                            InlineKeyboardButton("📗 GSheet 2 (Per Teknisi)", url=PSB_GSHEET_URL),
+                        ],
+                        [
+                            InlineKeyboardButton("⬅️ Kembali ke Rekap PSB", callback_data="prov:rekap_xlsx"),
+                            InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                        ],
+                    ]
+                ),
+            )
+        except Exception as exc:
+            await query.edit_message_text(
+                f"❌ <b>Gagal sinkronisasi ke Google Sheet:</b>\n<code>{html.escape(str(exc)[:220])}</code>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ Kembali ke Rekap PSB", callback_data="prov:rekap_xlsx")]]
+                ),
+            )
         return
 
     if data.startswith("prov:rekap_xlsx:") and data != "prov:rekap_xlsx:custom":
