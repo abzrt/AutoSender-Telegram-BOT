@@ -1646,8 +1646,11 @@ async def test_ading_done_auto_sync_to_gsheet_nnk_sny_only(tmp_path, monkeypatch
 
     # Bukan STO NNK/SNY (misal MLN) -> diabaikan
     assert parse_ading_done_for_gsheet(sample_done.replace("STO                 : NNK", "STO                 : MLN")) is None
-    # Belum DONE (misal STARTWORK) -> diabaikan
-    assert parse_ading_done_for_gsheet(sample_done.replace("DONE\n", "STARTWORK\n").replace("STATUS              : DONE", "STATUS              : STARTWORK")) is None
+    # Status selain DONE (misal STARTWORK / KENDALA) tetap ikut terdata untuk NNK/SNY
+    p_non_done = parse_ading_done_for_gsheet(
+        sample_done.replace("DONE\n", "STARTWORK\n").replace("STATUS              : DONE", "STATUS              : STARTWORK")
+    )
+    assert p_non_done is not None and p_non_done["status"] == "STARTWORK"
 
     # Mock submit_tech_psb_to_gsheet -> dipanggil sekali, lalu ter-dedup pada panggilan kedua
     calls: list[dict] = []

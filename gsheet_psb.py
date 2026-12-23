@@ -262,15 +262,11 @@ def resolve_nnk_sny_technician(
 
 
 def parse_ading_done_for_gsheet(text: str) -> dict[str, str] | None:
-    """Parse pesan ADING grup hanya jika STATUS == DONE dan STO NNK/SNY."""
+    """Parse semua pesan update ADING grup (DONE maupun non-DONE) khusus STO NNK/SNY."""
     if not text or not text.strip():
         return None
     fields: dict[str, str] = {}
-    first_line = ""
     for raw_line in text.splitlines():
-        s = raw_line.strip()
-        if s and not first_line:
-            first_line = s.upper()
         m = re.match(r"^\s*([A-Za-z0-9 _./-]+?)\s*:\s*(.*)$", raw_line)
         if not m:
             continue
@@ -279,8 +275,8 @@ def parse_ading_done_for_gsheet(text: str) -> dict[str, str] | None:
         if k and k not in fields:
             fields[k] = v
 
-    status = (fields.get("STATUS") or "").strip().upper()
-    if status != "DONE" and first_line != "DONE":
+    nama_tim = (fields.get("NAMA TIM") or fields.get("TEKNISI") or "").strip()
+    if not nama_tim or nama_tim in ("-", "--"):
         return None
 
     sto = (fields.get("STO") or "").strip().upper()
@@ -295,7 +291,8 @@ def parse_ading_done_for_gsheet(text: str) -> dict[str, str] | None:
     return {
         **report,
         "sto": sto,
-        "nama_tim": (fields.get("NAMA TIM") or fields.get("TEKNISI") or "").strip(),
+        "status": (fields.get("STATUS") or "").strip().upper(),
+        "nama_tim": nama_tim,
     }
 
 
