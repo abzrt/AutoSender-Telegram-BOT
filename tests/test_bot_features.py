@@ -1665,6 +1665,48 @@ async def test_ading_done_auto_sync_to_gsheet_nnk_sny_only(tmp_path, monkeypatch
     r2 = await sync_ading_done_to_gsheet(tmp_path, ZoneInfo("Asia/Makassar"), sample_done)
     assert r2 is None and len(calls) == 1
 
+    # SC sama dengan WONUM berbeda: non-DONE masuk dulu, lalu saat DONE datang -> upgrade & non-DONE berikutnya di-skip
+    from gsheet_psb import _order_dedup_key, _resolve_gsheet_date_range, _should_replace_order
+
+    non_done_msg = (
+        "STARTWORK\n"
+        "NO SC               : AOk4261113082914213d01c40\n"
+        "NO WONUM            : WO068376917\n"
+        "STO                 : NNK\n"
+        "NAMA PELANGGAN      : A AHMAD HIDAYAT\n"
+        "NAMA TIM            : RISQI (NNK)\n"
+        "STATUS              : STARTWORK\n"
+    )
+    done_msg = (
+        "DONE\n"
+        "NO SC               : AOk4261113082914213d01c40\n"
+        "NO WONUM            : WO068376916\n"
+        "STO                 : NNK\n"
+        "NAMA PELANGGAN      : A AHMAD HIDAYAT\n"
+        "LABEL DC            : T2X0I68EMQ9S\n"
+        "NAMA TIM            : RISQI (NNK)\n"
+        "STATUS              : DONE\n"
+    )
+    assert _order_dedup_key(parse_ading_done_for_gsheet(non_done_msg)) == "AOK4261113082914213D01C40"
+    assert _order_dedup_key(parse_ading_done_for_gsheet(done_msg)) == "AOK4261113082914213D01C40"
+    assert _should_replace_order({"is_done": False, "qr_pelanggan": "", "dt": "2026-11-13 10:00:00"}, {"is_done": True, "qr_pelanggan": "T2X", "dt": "2026-11-13 09:00:00"}) is True
+    assert _should_replace_order({"is_done": True, "qr_pelanggan": "T2X", "dt": "2026-11-13 09:00:00"}, {"is_done": False, "qr_pelanggan": "", "dt": "2026-11-13 12:00:00"}) is False
+
+    r_nd = await sync_ading_done_to_gsheet(tmp_path, ZoneInfo("Asia/Makassar"), non_done_msg)
+    assert r_nd is not None and r_nd["is_done"] is False and len(calls) == 2
+    # Non-DONE ulang pada SC sama -> skip
+    assert await sync_ading_done_to_gsheet(tmp_path, ZoneInfo("Asia/Makassar"), non_done_msg) is None
+    # DONE datang untuk SC sama (meski WONUM beda) -> boleh upgrade
+    r_d = await sync_ading_done_to_gsheet(tmp_path, ZoneInfo("Asia/Makassar"), done_msg)
+    assert r_d is not None and r_d["is_done"] is True and len(calls) == 3
+    # Setelah DONE, non-DONE yang datang lagi -> skip
+    assert await sync_ading_done_to_gsheet(tmp_path, ZoneInfo("Asia/Makassar"), non_done_msg) is None
+
+    s_dt, e_dt, lbl = _resolve_gsheet_date_range(ZoneInfo("Asia/Makassar"), "2026-11-11..2026-12-23")
+    assert s_dt.strftime("%Y-%m-%d") == "2026-11-11"
+    assert e_dt.strftime("%Y-%m-%d") == "2026-12-24"
+    assert lbl == "11/11/2026 - 23/12/2026"
+
 
 
 

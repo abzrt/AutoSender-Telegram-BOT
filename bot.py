@@ -87,6 +87,7 @@ from gsheet_psb import (
     parse_tech_psb_report,
     submit_tech_psb_to_gsheet,
     sync_ading_done_to_gsheet,
+    sync_ading_group_to_gsheet_range,
     sync_recent_ading_group_to_gsheet,
 )
 from provi_rekap import fetch_and_build_provi_rekap, parse_custom_rekap_range
@@ -5416,7 +5417,8 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                         InlineKeyboardButton("📅 Filter Tanggal (Custom)", callback_data="prov:rekap_xlsx:custom"),
                     ],
                     [
-                        InlineKeyboardButton("🔄 Sync ADING → GSheet Teknisi (3 Hari)", callback_data="prov:gsheet_sync:tech"),
+                        InlineKeyboardButton("🔄 Sync GSheet Teknisi (3 Hari)", callback_data="prov:gsheet_sync:tech"),
+                        InlineKeyboardButton("📅 GSheet Teknisi (Custom)", callback_data="prov:gsheet_sync:custom"),
                     ],
                     [
                         InlineKeyboardButton("📗 GSheet 1 (PSB PROVI)", url=PSB_GSHEET_MAIN_URL),
@@ -8381,7 +8383,7 @@ def _spawn_provi_rekap_task(
 
 
 async def provi_rekap_custom_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Mulai input rentang tanggal/bulan/tahun kustom untuk Rekap PSB Provisioning."""
+    """Mulai input rentang tanggal/bulan/tahun kustom untuk Rekap PSB Excel atau GSheet Per Teknisi."""
     query = update.callback_query
     if not query:
         return ConversationHandler.END
@@ -8390,12 +8392,24 @@ async def provi_rekap_custom_start(update: Update, context: ContextTypes.DEFAULT
         await deny_access(update)
         return ConversationHandler.END
     await query.answer()
+    is_gsheet = (query.data or "") == "prov:gsheet_sync:custom"
+    context.user_data["rekap_custom_target"] = "gsheet_tech" if is_gsheet else "excel"
+    title = (
+        "📅 Rekap GSheet Per Teknisi — Custom Tanggal"
+        if is_gsheet
+        else "📅 Filter Rentang Tanggal — Rekap PSB Provisioning"
+    )
+    extra = (
+        "\n\n<i>ℹ️ Data di tab GSheet teknisi (NNK &amp; SNY) akan ditimpa sesuai rentang tanggal ini (urutan kronologis; jika SC dobel hanya data DONE yang dipakai).</i>"
+        if is_gsheet
+        else ""
+    )
     await query.edit_message_text(
-        "<b>📅 Filter Rentang Tanggal — Rekap PSB Provisioning</b>\n\n"
+        f"<b>{title}</b>\n\n"
         "Ketik rentang tanggal (lengkap dengan <b>tanggal, bulan, dan tahun</b>):\n"
-        "• Rentang tanggal: <code>01/11/2026 - 15/11/2026</code>\n"
-        "• Satu tanggal: <code>05/11/2026</code>\n"
-        "• Satu bulan penuh: <code>11/2026</code> atau <code>2026-11</code>",
+        "• Rentang tanggal: <code>11/11/2026 - 23/12/2026</code>\n"
+        "• Satu tanggal: <code>05/12/2026</code>\n"
+        f"• Satu bulan penuh: <code>12/2026</code> atau <code>2026-12</code>{extra}",
         parse_mode="HTML",
         reply_markup=build_cancel_keyboard(),
     )
@@ -8415,12 +8429,68 @@ async def provi_rekap_custom_receive(update: Update, context: ContextTypes.DEFAU
         await update.message.reply_html(
             f"⚠️ {html.escape(str(exc))}\n\n"
             "Contoh yang valid:\n"
-            "• <code>01/11/2026 - 15/11/2026</code>\n"
-            "• <code>05/11/2026</code>\n"
-            "• <code>11/2026</code>",
+            "• <code>11/11/2026 - 23/12/2026</code>\n"
+            "• <code>05/12/2026</code>\n"
+            "• <code>12/2026</code>",
             reply_markup=build_cancel_keyboard(),
         )
         return PROVI_REKAP_ASK_RANGE
+
+    target = str(context.user_data.pop("rekap_custom_target", "excel"))
+    if target == "gsheet_tech":
+        status_msg = await update.message.reply_html(
+            f"⏳ <b>Merekap ADING (NNK &amp; SNY) periode <code>{html.escape(range_mode)}</code> ke Google Sheet Per Teknisi...</b>\n"
+            "Mohon tunggu, sedang mengambil data &amp; menyusun urutan kronologis (prioritas DONE jika SC dobel)."
+        )
+
+        async def _run_gsheet_range() -> None:
+            try:
+                res = await sync_ading_group_to_gsheet_range(
+                    config.schedules_file.parent,
+                    config.tzinfo,
+                    ADING_AUTO_ASSIGN_GROUP_ID,
+                    range_mode=range_mode,
+                    tech_users=load_tech_users(config.schedules_file.parent),
+                )
+                lines = []
+                for item in res["per_tech"]:
+                    icon = "✅" if item["ok"] else "❌"
+                    lines.append(
+                        f"{icon} <b>{html.escape(item['nama'])}</b> ({item['nik']}): "
+                        f"<b>{item['count']}</b> order (DONE: {item['done']}, Non-DONE: {item['non_done']})"
+                    )
+                await status_msg.edit_text(
+                    f"✅ <b>Rekap GSheet Per Teknisi Selesai!</b>\n"
+                    f"📅 Periode: <b>{html.escape(res['period_label'])}</b>\n"
+                    f"📨 Pesan ADING dipindai: <b>{res['scanned']}</b>\n"
+                    f"📋 Total baris masuk: <b>{res['total_written']}</b> "
+                    f"(DONE: <b>{res['total_done']}</b>, Non-DONE: <b>{res['total_non_done']}</b>)\n\n"
+                    + "\n".join(lines),
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton("📗 GSheet 1 (PSB PROVI)", url=PSB_GSHEET_MAIN_URL),
+                                InlineKeyboardButton("📗 GSheet 2 (Per Teknisi)", url=PSB_GSHEET_URL),
+                            ],
+                            [
+                                InlineKeyboardButton("📅 Custom Tanggal Lagi", callback_data="prov:gsheet_sync:custom"),
+                                InlineKeyboardButton("⬅️ Kembali ke Rekap PSB", callback_data="prov:rekap_xlsx"),
+                            ],
+                        ]
+                    ),
+                )
+            except Exception as exc:
+                await status_msg.edit_text(
+                    f"❌ <b>Gagal rekap GSheet Per Teknisi:</b>\n<code>{html.escape(str(exc)[:240])}</code>",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("⬅️ Kembali ke Rekap PSB", callback_data="prov:rekap_xlsx")]]
+                    ),
+                )
+
+        asyncio.create_task(_run_gsheet_range())
+        return ConversationHandler.END
 
     status_msg = await update.message.reply_html(
         f"⏳ <b>Mengambil data periode <code>{html.escape(range_mode)}</code> dari grup TEAM PT 1 NUNUKAN &amp; SONIC PT.1 NUNUKAN...</b>\n"
@@ -11384,7 +11454,7 @@ def main() -> None:
             CommandHandler(["cek", "status"], cmd_cek),
             CommandHandler(["wo", "ao", "sc"], cmd_wo),
             CallbackQueryHandler(chk_add_start, pattern=r"^chk:add:(provisioning|assurance|maintenance)$"),
-            CallbackQueryHandler(provi_rekap_custom_start, pattern=r"^prov:rekap_xlsx:custom$"),
+            CallbackQueryHandler(provi_rekap_custom_start, pattern=r"^prov:(rekap_xlsx|gsheet_sync):custom$"),
             CallbackQueryHandler(tech_add_start, pattern=r"^tech:add$"),
             CallbackQueryHandler(tech_otp_link_start, pattern=r"^tech:otplink$"),
             CallbackQueryHandler(tech_psb_rekap_start, pattern=r"^tech:rekap:start$"),

@@ -76,7 +76,7 @@ function doPost(e) {
       });
     }
 
-    targetSheet.appendRow([
+    const rowValues = [
       data.tanggal || Utilities.formatDate(new Date(), "Asia/Makassar", "yyyy-MM-dd"),
       nik,
       nama,
@@ -86,7 +86,27 @@ function doPost(e) {
       data.nama_customer || "",
       data.qr_pelanggan || "",
       data.qr_odp || ""
-    ]);
+    ];
+
+    // Cegah dobel berdasarkan nomor SC (kolom D / index 3): jika sudah ada, timpa baris tersebut (misal non-DONE -> DONE)
+    const scKey = String(data.sc || "").trim().toUpperCase();
+    const lastRow = targetSheet.getLastRow();
+    if (scKey && lastRow > 1) {
+      const scCol = targetSheet.getRange(2, 4, lastRow - 1, 1).getValues();
+      for (let r = scCol.length - 1; r >= 0; r--) {
+        if (String(scCol[r][0] || "").trim().toUpperCase() === scKey) {
+          targetSheet.getRange(r + 2, 1, 1, HEADERS.length).setValues([rowValues]);
+          return _json({
+            ok: true,
+            sheet: targetSheet.getName(),
+            updated: true,
+            message: "Berhasil diperbarui di sheet " + targetSheet.getName()
+          });
+        }
+      }
+    }
+
+    targetSheet.appendRow(rowValues);
 
     return _json({
       ok: true,
