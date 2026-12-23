@@ -59,6 +59,23 @@ function doPost(e) {
       targetSheet.appendRow(HEADERS);
     }
 
+    // Mode batch timpa seluruh data (baris 2..akhir) agar tanggal berurutan rapi
+    if (data.action === "replace_rows" && Array.isArray(data.rows)) {
+      const lastRow = targetSheet.getLastRow();
+      if (lastRow > 1) {
+        targetSheet.getRange(2, 1, lastRow - 1, HEADERS.length).clearContent();
+      }
+      if (data.rows.length > 0) {
+        targetSheet.getRange(2, 1, data.rows.length, HEADERS.length).setValues(data.rows);
+      }
+      return _json({
+        ok: true,
+        sheet: targetSheet.getName(),
+        count: data.rows.length,
+        message: "Berhasil menimpa " + data.rows.length + " baris di sheet " + targetSheet.getName()
+      });
+    }
+
     targetSheet.appendRow([
       data.tanggal || Utilities.formatDate(new Date(), "Asia/Makassar", "yyyy-MM-dd"),
       nik,
