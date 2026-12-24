@@ -1741,8 +1741,20 @@ async def test_service_credential_updates_and_menu(tmp_path, monkeypatch) -> Non
     assert oss_w.set_credentials("new_oss_pass") == ("16830482", "new_oss_pass")
     assert oss_w._credentials()[:2] == ("16830482", "new_oss_pass")
 
-    # Entry point cred:set:ops masuk ke state ONT_SET_PASS dengan target ops
+    # Entry point cred:menu & cred:set:ops berjalan tanpa error
+    from bot import handle_menu_callback
+
     cfg = BotConfig(bot_token="dummy", admin_ids={217411824}, schedules_file=tmp_path / "schedules.json")
+    q_menu = SimpleNamespace(data="cred:menu", answer=AsyncMock(), edit_message_text=AsyncMock(), message=None)
+    upd_menu = SimpleNamespace(
+        callback_query=q_menu,
+        effective_user=SimpleNamespace(id=217411824),
+        effective_chat=SimpleNamespace(id=217411824, type="private"),
+    )
+    ctx_menu = SimpleNamespace(bot_data={"config": cfg, "scheduler": None, "jobs": []}, user_data={}, bot=AsyncMock())
+    await handle_menu_callback(upd_menu, ctx_menu)
+    q_menu.edit_message_text.assert_awaited_once()
+
     q = SimpleNamespace(data="cred:set:ops", answer=AsyncMock(), edit_message_text=AsyncMock())
     upd = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=217411824))
     ctx = SimpleNamespace(bot_data={"config": cfg}, user_data={})

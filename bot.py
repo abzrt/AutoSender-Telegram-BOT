@@ -5676,7 +5676,16 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         flow_u = load_service_credential(sdir, "flow")[0] or os.getenv("FLOW_USER", "16830482").strip() or "-"
         oss_u = load_service_credential(sdir, "oss")[0] or os.getenv("OSS_USER", "").strip() or "-"
         lensa_w: LensaOntWorker = context.bot_data.setdefault("lensa_worker", LensaOntWorker(state_dir=sdir))
-        lensa_u = lensa_w._load_saved_credentials()[0] or os.getenv("LENSA_USER", "").strip() or "-"
+        lensa_u = os.getenv("LENSA_USER", "").strip()
+        lensa_cf = lensa_w._cred_file()
+        if lensa_cf is not None and lensa_cf.exists():
+            try:
+                lensa_saved = json.loads(lensa_cf.read_text(encoding="utf-8"))
+                if isinstance(lensa_saved, dict) and str(lensa_saved.get("user") or "").strip():
+                    lensa_u = str(lensa_saved["user"]).strip()
+            except Exception:
+                pass
+        lensa_u = lensa_u or "-"
         await query.edit_message_text(
             "<b>🔑 Kelola Password Login Web &amp; Aplikasi</b>\n\n"
             f"• <b>Lensa Ops / TACC:</b> <code>{html.escape(ops_u)}</code>\n"
