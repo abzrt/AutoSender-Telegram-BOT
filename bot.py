@@ -265,7 +265,10 @@ def build_autosender_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("💾 Backup Data", callback_data="menu:backup"),
                 InlineKeyboardButton("🎛️ Filter STO", callback_data="sto:menu"),
             ],
-            [InlineKeyboardButton("🔐 Auto OTP Teknisi", callback_data="otp:menu")],
+            [
+                InlineKeyboardButton("🔐 Auto OTP Teknisi", callback_data="otp:menu"),
+                InlineKeyboardButton("🔑 Password Login", callback_data="cred:menu"),
+            ],
             [
                 InlineKeyboardButton("🆔 Cek Chat ID", callback_data="menu:chatid"),
                 InlineKeyboardButton("🔄 Reload", callback_data="menu:reload"),
@@ -5665,6 +5668,38 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
+    if data == "cred:menu":
+        from cred_store import load_service_credential
+
+        sdir = config.schedules_file.parent
+        ops_u = load_service_credential(sdir, "ops")[0] or os.getenv("OPS_USER", "").strip() or "-"
+        flow_u = load_service_credential(sdir, "flow")[0] or os.getenv("FLOW_USER", "16830482").strip() or "-"
+        oss_u = load_service_credential(sdir, "oss")[0] or os.getenv("OSS_USER", "").strip() or "-"
+        lensa_w: LensaOntWorker = context.bot_data.setdefault("lensa_worker", LensaOntWorker(state_dir=sdir))
+        lensa_u = lensa_w._load_saved_credentials()[0] or os.getenv("LENSA_USER", "").strip() or "-"
+        await query.edit_message_text(
+            "<b>🔑 Kelola Password Login Web &amp; Aplikasi</b>\n\n"
+            f"• <b>Lensa Ops / TACC:</b> <code>{html.escape(ops_u)}</code>\n"
+            f"• <b>I-Booster / Lensa-Chat:</b> <code>{html.escape(lensa_u)}</code>\n"
+            f"• <b>WFM FLOW:</b> <code>{html.escape(flow_u)}</code>\n"
+            f"• <b>OSS / NOSSA Incident:</b> <code>{html.escape(oss_u)}</code>\n\n"
+            "Pilih layanan yang ingin diperbarui passwordnya:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🔑 Ganti Password TACC / Lensa Ops", callback_data="cred:set:ops")],
+                    [InlineKeyboardButton("🔑 Ganti Password I-Booster / Lensa-Chat", callback_data="cred:set:lensa")],
+                    [InlineKeyboardButton("🔑 Ganti Password WFM FLOW", callback_data="cred:set:flow")],
+                    [InlineKeyboardButton("🔑 Ganti Password OSS / NOSSA", callback_data="cred:set:oss")],
+                    [
+                        InlineKeyboardButton("⬅️ Kembali ke Setting", callback_data="menu:setting"),
+                        InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
+                    ],
+                ]
+            ),
+        )
+        return
+
     if data == "prov:wfmstatus":
         worker: WfmFlowWorker | None = context.bot_data.get("wfm_worker")
         st = worker.get_status() if worker else {"session_active": False, "waiting_for_otp": False, "last_keepalive_at": "-", "dispatches_today": 0}
@@ -5697,7 +5732,10 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(
                     [
-                        [InlineKeyboardButton("🔄 Refresh Status", callback_data="prov:wfmstatus")],
+                        [
+                            InlineKeyboardButton("🔄 Refresh Status", callback_data="prov:wfmstatus"),
+                            InlineKeyboardButton("🔑 Ganti Password FLOW", callback_data="cred:set:flow"),
+                        ],
                         [
                             InlineKeyboardButton("⬅️ Kembali ke Provisioning", callback_data="menu:provisioning"),
                             InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home"),
@@ -5960,6 +5998,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         kb = InlineKeyboardMarkup(
             [
                 [toggle_btn, InlineKeyboardButton("🔄 Refresh", callback_data="oss:bridge:menu")],
+                [InlineKeyboardButton("🔑 Ganti Password OSS / NOSSA", callback_data="cred:set:oss")],
                 [InlineKeyboardButton("⬅️ Kembali ke Assurance", callback_data="menu:assurance")],
             ]
         )
@@ -7349,10 +7388,12 @@ async def _handle_ading_auto_assign(
     worker: OpsAssignWorker = application.bot_data.setdefault("ops_worker", OpsAssignWorker(state_dir))
     admin_ids = sorted(get_all_admin_ids(config, application.bot_data))
 
-    async def _notify_admins(msg_html: str) -> None:
+    async def _notify_admins(msg_html: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
         for aid in admin_ids:
             try:
-                await application.bot.send_message(chat_id=aid, text=msg_html, parse_mode="HTML")
+                await application.bot.send_message(
+                    chat_id=aid, text=msg_html, parse_mode="HTML", reply_markup=reply_markup
+                )
             except Exception as exc:
                 logger.debug("[ADING-AUTOASSIGN] Gagal kirim notif ke admin %s: %s", aid, exc)
 
@@ -7381,12 +7422,21 @@ async def _handle_ading_auto_assign(
             customer=parsed.get("customer") or "",
         )
         logger.warning("[ADING-AUTOASSIGN] Order %s tidak ditemukan di Lensa Ops: %s", parsed["queries"], last_err)
+        err_low = last_err.lower()
+        ops_auth_kb = (
+            InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔑 Perbarui Password TACC / Lensa Ops", callback_data="cred:set:ops")]]
+            )
+            if any(k in err_low for k in ("login", "ops_pass", "password", "sso", "unauthorized", "401", "kredensial"))
+            else None
+        )
         await _notify_admins(
             "⚠️ <b>Auto-Assign ADING Gagal (Order Tidak Ditemukan)</b>\n\n"
             f"📋 Order: <code>{html.escape(' / '.join(parsed['queries']))}</code>\n"
             f"📶 SN ONT: <code>{html.escape(parsed['sn_ont'])}</code>\n"
             f"👷 Nama Tim: <b>{html.escape(parsed['nama_tim'] or '-')}</b>\n"
-            f"❌ Detail: <code>{html.escape(last_err[:200])}</code>"
+            f"❌ Detail: <code>{html.escape(last_err[:200])}</code>",
+            reply_markup=ops_auth_kb,
         )
         return False
 
@@ -7474,13 +7524,22 @@ async def _handle_ading_auto_assign(
             customer=parsed.get("customer") or "",
         )
         logger.warning("[ADING-AUTOASSIGN] Gagal assign %s ke %s (%s): %s", used_query, tech_label, tech_nik, exc)
+        err_low2 = str(exc).lower()
+        ops_auth_kb2 = (
+            InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔑 Perbarui Password TACC / Lensa Ops", callback_data="cred:set:ops")]]
+            )
+            if any(k in err_low2 for k in ("login", "ops_pass", "password", "sso", "unauthorized", "401", "kredensial"))
+            else None
+        )
         await _notify_admins(
             "❌ <b>Auto-Assign ADING Gagal</b>\n\n"
             f"📋 Order: <code>{html.escape(used_query)}</code>\n"
             f"🏢 STO: <code>{html.escape(sto or '-')}</code>\n"
             f"📶 SN ONT: <code>{html.escape(parsed['sn_ont'])}</code>\n"
             f"👷 Teknisi: <b>{html.escape(tech_label)}</b> (<code>{html.escape(tech_nik)}</code>)\n"
-            f"❌ Error: <code>{html.escape(str(exc)[:220])}</code>"
+            f"❌ Error: <code>{html.escape(str(exc)[:220])}</code>",
+            reply_markup=ops_auth_kb2,
         )
         return False
 
@@ -9222,7 +9281,7 @@ def _spawn_ont_task(
 
 
 async def ont_setpass_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Mulai alur ganti password (atau NIK|password) akun I-Booster / Lensa-Chat (khusus Admin)."""
+    """Mulai alur perbarui password (atau NIK|password) untuk Lensa Ops/TACC, I-Booster, WFM FLOW, atau OSS."""
     query = update.callback_query
     if not query or not query.data:
         return ConversationHandler.END
@@ -9232,13 +9291,28 @@ async def ont_setpass_start(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return ConversationHandler.END
     await query.answer()
 
-    parts = query.data.split(":")
-    retry_no = parts[3].strip() if len(parts) >= 4 and parts[3].strip().isdigit() else ""
+    qdata = query.data
+    retry_no = ""
+    if qdata.startswith("cred:set:"):
+        target = qdata.split(":", 2)[2].strip().lower()
+    else:
+        target = "lensa"
+        parts = qdata.split(":")
+        retry_no = parts[3].strip() if len(parts) >= 4 and parts[3].strip().isdigit() else ""
+
+    labels = {
+        "ops": "Lensa Ops / TACC (ops.tacc.id)",
+        "lensa": "I-Booster / Lensa-Chat",
+        "flow": "WFM FLOW (flow.telkomakses.co.id)",
+        "oss": "OSS / NOSSA Incident (insera-sso.telkom.co.id)",
+    }
+    label = labels.get(target, "I-Booster / Lensa-Chat")
+    context.user_data["cred_target"] = target if target in labels else "lensa"
     context.user_data["ont_setpass_retry_no"] = retry_no
     await query.edit_message_text(
-        "<b>🔑 Ganti Password I-Booster (Lensa-Chat)</b>\n\n"
-        "Silakan ketik <b>Password Baru</b> untuk akun Lensa-Chat.\n"
-        "Jika sekaligus ganti akun/NIK, ketik format: <code>NIK|PASSWORD_BARU</code>\n\n"
+        f"<b>🔑 Perbarui Password — {html.escape(label)}</b>\n\n"
+        f"Silakan ketik <b>Password Baru</b> untuk akun {html.escape(label)}.\n"
+        "Jika sekaligus ganti NIK/Username, ketik format: <code>NIK|PASSWORD_BARU</code>\n\n"
         "<i>Pesan password Anda akan langsung dihapus otomatis demi keamanan.</i>",
         parse_mode="HTML",
         reply_markup=build_cancel_keyboard(),
@@ -9247,7 +9321,7 @@ async def ont_setpass_start(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def ont_setpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Simpan password baru Lensa-Chat & langsung uji login."""
+    """Simpan password baru untuk layanan terpilih (Lensa Ops/TACC, I-Booster, WFM FLOW, OSS) & uji login bila didukung."""
     if not update.message or not update.message.text or not update.effective_chat:
         return ONT_SET_PASS
     config: BotConfig = context.bot_data["config"]
@@ -9268,14 +9342,107 @@ async def ont_setpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
         new_user = u_part.strip() or None
         new_pass = p_part.strip()
 
+    target = str(context.user_data.get("cred_target") or "lensa").strip().lower()
+    state_dir = config.schedules_file.parent
+    chat_id = update.effective_chat.id
+
+    if target == "ops":
+        ops_worker: OpsAssignWorker = context.bot_data.setdefault("ops_worker", OpsAssignWorker(state_dir))
+        try:
+            saved_user, _ = ops_worker.set_credentials(new_pass, new_user)
+        except ValueError as exc:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"⚠️ {html.escape(str(exc))}\n\nSilakan ketik ulang password baru:",
+                parse_mode="HTML",
+                reply_markup=build_cancel_keyboard(),
+            )
+            return ONT_SET_PASS
+
+        status_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"⏳ <b>Menguji login Lensa Ops / TACC</b> untuk NIK <code>{html.escape(saved_user)}</code>...",
+            parse_mode="HTML",
+        )
+
+        async def _notify_ops(msg_html: str) -> None:
+            try:
+                await context.bot.send_message(chat_id=chat_id, text=msg_html, parse_mode="HTML")
+            except Exception:
+                pass
+
+        try:
+            await ops_worker.ensure_logged_in(_notify_ops)
+        except Exception as exc:
+            await status_msg.edit_text(
+                f"❌ <b>Login Lensa Ops / TACC masih gagal</b> untuk NIK <code>{html.escape(saved_user)}</code>:\n"
+                f"<code>{html.escape(str(exc))}</code>\n\n"
+                "Silakan ketik ulang <b>Password Baru</b> (atau <code>NIK|PASSWORD_BARU</code>), atau klik Batal:",
+                parse_mode="HTML",
+                reply_markup=build_cancel_keyboard(),
+            )
+            return ONT_SET_PASS
+
+        context.user_data.pop("cred_target", None)
+        await status_msg.edit_text(
+            f"✅ <b>Password Lensa Ops / TACC berhasil diperbarui &amp; login sukses!</b>\n"
+            f"🪪 NIK aktif: <code>{html.escape(saved_user)}</code>\n"
+            "<i>Sesi Assign &amp; Auto-Assign ADING sudah aktif dengan password baru.</i>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🔑 Kelola Password Login", callback_data="cred:menu")],
+                    [InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home")],
+                ]
+            ),
+        )
+        return ConversationHandler.END
+
+    if target in ("flow", "oss"):
+        try:
+            if target == "flow":
+                fw: WfmFlowWorker = context.bot_data.setdefault("wfm_worker", WfmFlowWorker(state_dir))
+                saved_user, _ = fw.set_credentials(new_pass, new_user)
+                svc_name = "WFM FLOW"
+            else:
+                ow: OssIncidentWorker = context.bot_data.setdefault("oss_worker", OssIncidentWorker(state_dir))
+                saved_user, _ = ow.set_credentials(new_pass, new_user)
+                svc_name = "OSS / NOSSA Incident"
+        except ValueError as exc:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"⚠️ {html.escape(str(exc))}\n\nSilakan ketik ulang password baru:",
+                parse_mode="HTML",
+                reply_markup=build_cancel_keyboard(),
+            )
+            return ONT_SET_PASS
+
+        context.user_data.pop("cred_target", None)
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"✅ <b>Password {html.escape(svc_name)} berhasil diperbarui!</b>\n"
+                f"🪪 NIK aktif: <code>{html.escape(saved_user)}</code>\n"
+                "<i>Sesi lama sudah direset dan login berikutnya akan otomatis memakai password baru.</i>"
+            ),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🔑 Kelola Password Login", callback_data="cred:menu")],
+                    [InlineKeyboardButton("🏠 Menu Awal", callback_data="menu:home")],
+                ]
+            ),
+        )
+        return ConversationHandler.END
+
     worker: LensaOntWorker = context.bot_data.setdefault(
-        "lensa_worker", LensaOntWorker(state_dir=config.schedules_file.parent)
+        "lensa_worker", LensaOntWorker(state_dir=state_dir)
     )
     try:
         saved_user, _ = worker.set_credentials(new_pass, new_user)
     except ValueError as exc:
         await context.bot.send_message(
-            chat_id=update.effective_chat.id,
+            chat_id=chat_id,
             text=f"⚠️ {html.escape(str(exc))}\n\nSilakan ketik ulang password baru:",
             parse_mode="HTML",
             reply_markup=build_cancel_keyboard(),
@@ -9283,7 +9450,7 @@ async def ont_setpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
         return ONT_SET_PASS
 
     status_msg = await context.bot.send_message(
-        chat_id=update.effective_chat.id,
+        chat_id=chat_id,
         text=f"⏳ <b>Menguji login Lensa-Chat</b> untuk NIK <code>{html.escape(saved_user)}</code>...",
         parse_mode="HTML",
     )
@@ -9299,6 +9466,7 @@ async def ont_setpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return ONT_SET_PASS
 
+    context.user_data.pop("cred_target", None)
     retry_no = str(context.user_data.pop("ont_setpass_retry_no", "") or "").strip()
     if retry_no:
         await status_msg.edit_text(
@@ -9306,7 +9474,7 @@ async def ont_setpass_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"⏳ Melanjutkan ukur ONT <code>{html.escape(retry_no)}</code>...",
             parse_mode="HTML",
         )
-        _spawn_ont_task(context, update.effective_chat.id, status_msg, retry_no, do_reboot=False)
+        _spawn_ont_task(context, chat_id, status_msg, retry_no, do_reboot=False)
         return ConversationHandler.END
 
     await status_msg.edit_text(
@@ -9824,8 +9992,14 @@ def _spawn_ops_search_task(
                     InlineKeyboardButton("🔄 Coba Lagi", callback_data=retry_cb),
                     InlineKeyboardButton("➕ Add WO", callback_data=f"ops:addwo:{origin}"),
                 ],
-                [InlineKeyboardButton("⬅️ Kembali", callback_data=back_cb)],
             ]
+            if not is_tech_only and any(
+                k in str(exc).lower() for k in ("login", "ops_pass", "password", "sso", "unauthorized", "401", "kredensial")
+            ):
+                err_rows.append(
+                    [InlineKeyboardButton("🔑 Perbarui Password TACC / Lensa Ops", callback_data="cred:set:ops")]
+                )
+            err_rows.append([InlineKeyboardButton("⬅️ Kembali", callback_data=back_cb)])
             try:
                 await status_msg.edit_text(
                     err_html,
@@ -9934,11 +10108,19 @@ def _spawn_ops_assign_task(
                 f"❌ <b>Gagal Assign</b> <code>{html.escape(query_text)}</code> ke <b>{html.escape(tech_label)}</b>:\n"
                 f"<code>{html.escape(str(exc))}</code>"
             )
+            err_kb_rows = []
+            if not is_tech_only and any(
+                k in str(exc).lower() for k in ("login", "ops_pass", "password", "sso", "unauthorized", "401", "kredensial")
+            ):
+                err_kb_rows.append(
+                    [InlineKeyboardButton("🔑 Perbarui Password TACC / Lensa Ops", callback_data="cred:set:ops")]
+                )
+            err_kb_rows.append([InlineKeyboardButton(back_lbl, callback_data=back_cb)])
             try:
                 await status_msg.edit_text(
                     err_html,
                     parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(back_lbl, callback_data=back_cb)]]),
+                    reply_markup=InlineKeyboardMarkup(err_kb_rows),
                 )
             except TelegramError:
                 await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
@@ -10276,18 +10458,23 @@ def _spawn_ops_status_task(
                 f"❌ <b>Gagal cek status</b> (<code>{html.escape(query_text)}</code>):\n"
                 f"<code>{html.escape(str(exc))}</code>"
             )
+            st_err_rows = [
+                [
+                    InlineKeyboardButton("🔄 Coba Lagi", callback_data=f"ops:status:{origin}"),
+                    InlineKeyboardButton(back_lbl, callback_data=back_cb),
+                ]
+            ]
+            if not is_tech_only and any(
+                k in str(exc).lower() for k in ("login", "ops_pass", "password", "sso", "unauthorized", "401", "kredensial")
+            ):
+                st_err_rows.insert(
+                    0, [InlineKeyboardButton("🔑 Perbarui Password TACC / Lensa Ops", callback_data="cred:set:ops")]
+                )
             try:
                 await status_msg.edit_text(
                     err_html,
                     parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup(
-                        [
-                            [
-                                InlineKeyboardButton("🔄 Coba Lagi", callback_data=f"ops:status:{origin}"),
-                                InlineKeyboardButton(back_lbl, callback_data=back_cb),
-                            ]
-                        ]
-                    ),
+                    reply_markup=InlineKeyboardMarkup(st_err_rows),
                 )
             except TelegramError:
                 await context.bot.send_message(chat_id=chat_id, text=err_html, parse_mode="HTML")
@@ -11344,7 +11531,7 @@ def main() -> None:
             CallbackQueryHandler(restore_start, pattern=r"^backup:restore$"),
             CommandHandler("restore", restore_start),
             CallbackQueryHandler(ont_ask_start, pattern=r"^prov:ont:(restart|ukur)$"),
-            CallbackQueryHandler(ont_setpass_start, pattern=r"^prov:ont:setpass(?::\d+)?$"),
+            CallbackQueryHandler(ont_setpass_start, pattern=r"^(?:prov:ont:setpass(?::\d+)?|cred:set:(?:ops|lensa|flow|oss))$"),
             CommandHandler(["restartont", "rebootont"], cmd_restartont),
             CommandHandler(["ukuront", "ukur", "ont"], cmd_ukuront),
             CallbackQueryHandler(ops_assign_start, pattern=r"^ops:(?:assign|addwo):(prov|assur)$"),

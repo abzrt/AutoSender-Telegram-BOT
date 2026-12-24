@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from ops_worker import generate_totp_code
+from cred_store import load_service_credential, save_service_credential
 
 logger = logging.getLogger("telegram-autosender.oss")
 
@@ -87,12 +88,32 @@ class OssIncidentWorker:
         return lock
 
     def _credentials(self) -> tuple[str, str, str]:
-        user = os.getenv("OSS_USER", "").strip()
-        pwd = os.getenv("OSS_PASS", "").strip()
+        saved_u, saved_p = load_service_credential(self.state_file.parent, "oss")
+        user = saved_u or os.getenv("OSS_USER", "").strip()
+        pwd = saved_p or os.getenv("OSS_PASS", "").strip()
         totp_secret = os.getenv("OSS_TOTP_SECRET", "").strip()
         if not user or not pwd:
             raise RuntimeError("Kredensial OSS Incident belum diatur (set OSS_USER dan OSS_PASS).")
         return user, pwd, totp_secret
+
+    def set_credentials(self, new_pass: str, new_user: str | None = None) -> tuple[str, str]:
+        """Perbarui password (dan opsional NIK/user) OSS / NOSSA lalu reset sesi lama."""
+        saved_u, _ = load_service_credential(self.state_file.parent, "oss")
+        eff_user = (new_user or "").strip() or saved_u or os.getenv("OSS_USER", "").strip()
+        user, pwd = save_service_credential(
+            self.state_file.parent,
+            "oss",
+            user=eff_user,
+            password=new_pass,
+            env_user="OSS_USER",
+            env_pass="OSS_PASS",
+        )
+        try:
+            if self.state_file.exists():
+                self.state_file.unlink()
+        except Exception:
+            pass
+        return user, pwd
 
     def submit_otp(self, code: str) -> bool:
         """Terima kode OTP 6 digit Google Authenticator dari perintah /otposs Telegram."""

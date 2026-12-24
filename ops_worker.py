@@ -33,6 +33,8 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from cred_store import load_service_credential, save_service_credential
+
 logger = logging.getLogger("telegram-autosender.ops")
 
 OPS_BASE_URL = "https://ops.tacc.id"
@@ -175,8 +177,9 @@ class OpsAssignWorker:
         return lock
 
     def _credentials(self) -> tuple[str, str, str, str]:
-        user = os.getenv("OPS_USER", "").strip()
-        pwd = os.getenv("OPS_PASS", "").strip()
+        saved_u, saved_p = load_service_credential(self.state_file.parent, "ops")
+        user = saved_u or os.getenv("OPS_USER", "").strip()
+        pwd = saved_p or os.getenv("OPS_PASS", "").strip()
         login_type = os.getenv("OPS_LOGIN_TYPE", "sso").strip().lower() or "sso"
         totp_secret = os.getenv("OPS_TOTP_SECRET", "").strip()
         if not user or not pwd:
@@ -184,6 +187,29 @@ class OpsAssignWorker:
                 "Kredensial Lensa Ops belum diatur. Set environment variable OPS_USER dan OPS_PASS."
             )
         return user, pwd, login_type, totp_secret
+
+    def set_credentials(self, new_pass: str, new_user: str | None = None) -> tuple[str, str]:
+        """Perbarui password (dan opsional NIK/user) Lensa Ops / TACC lalu reset sesi lama."""
+        saved_u, _ = load_service_credential(self.state_file.parent, "ops")
+        eff_user = (new_user or "").strip() or saved_u or os.getenv("OPS_USER", "").strip()
+        user, pwd = save_service_credential(
+            self.state_file.parent,
+            "ops",
+            user=eff_user,
+            password=new_pass,
+            env_user="OPS_USER",
+            env_pass="OPS_PASS",
+        )
+        self.session_active = False
+        self._lc_token = ""
+        self._lc_token_exp = 0.0
+        self._clients.clear()
+        try:
+            if self.state_file.exists():
+                self.state_file.unlink()
+        except Exception:
+            pass
+        return user, pwd
 
     def get_status(self) -> dict[str, Any]:
         return {

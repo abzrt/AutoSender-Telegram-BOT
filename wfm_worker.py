@@ -18,6 +18,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from cred_store import load_service_credential, save_service_credential
+
 logger = logging.getLogger("telegram-autosender.wfm")
 
 FLOW_BASE_URL = "https://flow.telkomakses.co.id"
@@ -96,8 +98,9 @@ class WfmFlowWorker:
 
     def __init__(self, state_dir: Path) -> None:
         self.state_file = state_dir / "wfm_storage_state.json"
-        self.flow_user = os.getenv("FLOW_USER", "16830482").strip()
-        self.flow_pass = os.getenv("FLOW_PASS", "narindo1").strip()
+        saved_u, saved_p = load_service_credential(state_dir, "flow")
+        self.flow_user = saved_u or os.getenv("FLOW_USER", "16830482").strip()
+        self.flow_pass = saved_p or os.getenv("FLOW_PASS", "narindo1").strip()
         self._lock = asyncio.Lock()
         self._pw: Any = None
         self._browser: Any = None
@@ -120,6 +123,27 @@ class WfmFlowWorker:
             self._dispatch_date = today
             self.dispatches_today = 0
         self.dispatches_today += 1
+
+    def set_credentials(self, new_pass: str, new_user: str | None = None) -> tuple[str, str]:
+        """Perbarui password (dan opsional NIK/user) WFM FLOW lalu reset sesi lama."""
+        eff_user = (new_user or "").strip() or self.flow_user or os.getenv("FLOW_USER", "16830482").strip()
+        user, pwd = save_service_credential(
+            self.state_file.parent,
+            "flow",
+            user=eff_user,
+            password=new_pass,
+            env_user="FLOW_USER",
+            env_pass="FLOW_PASS",
+        )
+        self.flow_user = user
+        self.flow_pass = pwd
+        self.session_active = False
+        try:
+            if self.state_file.exists():
+                self.state_file.unlink()
+        except Exception:
+            pass
+        return user, pwd
 
     def get_status(self) -> dict[str, Any]:
         today = self._now_wita().strftime("%Y-%m-%d")

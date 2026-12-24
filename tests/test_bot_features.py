@@ -1708,6 +1708,49 @@ async def test_ading_done_auto_sync_to_gsheet_nnk_sny_only(tmp_path, monkeypatch
     assert lbl == "11/11/2026 - 23/12/2026"
 
 
+@pytest.mark.anyio
+async def test_service_credential_updates_and_menu(tmp_path, monkeypatch) -> None:
+    import cred_store
+    from bot import ONT_SET_PASS, build_autosender_menu_keyboard, ont_setpass_start
+    from ops_worker import OpsAssignWorker
+    from oss_worker import OssIncidentWorker
+    from wfm_worker import WfmFlowWorker
+
+    # Jangan sentuh .env asli saat unit test
+    monkeypatch.setattr(cred_store, "_sync_dotenv_vars", lambda updates, env_path=None: None)
+    monkeypatch.setenv("OPS_USER", "16830482")
+    monkeypatch.setenv("OPS_PASS", "old_ops")
+    monkeypatch.setenv("FLOW_USER", "16830482")
+    monkeypatch.setenv("FLOW_PASS", "old_flow")
+    monkeypatch.setenv("OSS_USER", "16830482")
+    monkeypatch.setenv("OSS_PASS", "old_oss")
+
+    # Menu Setting menampilkan tombol Password Login
+    set_cbs = [btn.callback_data for row in build_autosender_menu_keyboard().inline_keyboard for btn in row]
+    assert "cred:menu" in set_cbs
+
+    ops_w = OpsAssignWorker(tmp_path)
+    assert ops_w.set_credentials("new_ops_pass") == ("16830482", "new_ops_pass")
+    assert ops_w._credentials()[:2] == ("16830482", "new_ops_pass")
+
+    wfm_w = WfmFlowWorker(tmp_path)
+    assert wfm_w.set_credentials("new_flow_pass", "16999999") == ("16999999", "new_flow_pass")
+    assert WfmFlowWorker(tmp_path).flow_pass == "new_flow_pass"
+
+    oss_w = OssIncidentWorker(tmp_path)
+    assert oss_w.set_credentials("new_oss_pass") == ("16830482", "new_oss_pass")
+    assert oss_w._credentials()[:2] == ("16830482", "new_oss_pass")
+
+    # Entry point cred:set:ops masuk ke state ONT_SET_PASS dengan target ops
+    cfg = BotConfig(bot_token="dummy", admin_ids={217411824}, schedules_file=tmp_path / "schedules.json")
+    q = SimpleNamespace(data="cred:set:ops", answer=AsyncMock(), edit_message_text=AsyncMock())
+    upd = SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=217411824))
+    ctx = SimpleNamespace(bot_data={"config": cfg}, user_data={})
+    st = await ont_setpass_start(upd, ctx)
+    assert st == ONT_SET_PASS
+    assert ctx.user_data["cred_target"] == "ops"
+
+
 
 
 
